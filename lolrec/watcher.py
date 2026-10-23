@@ -227,8 +227,11 @@ class GameWatcher(QObject):
             self._wait_game_end()
             return
 
-        if info.puuid and info.puuid != s.puuid:
-            s.puuid = info.puuid
+        # 클라이언트의 PUUID 는 Riot API 의 PUUID 와 달라 저장하지 않는다. API 용은 Riot ID 로 조회한다
+        if info.riot_id and info.riot_id != s.detected_riot_id:
+            s.detected_riot_id = info.riot_id
+            if not s.riot_id:
+                s.puuid = ""  # 다른 계정으로 바뀌었을 수 있다
             save_settings(s)
 
         platform = normalize_platform(s.region if s.region != "auto" else info.region)
@@ -251,7 +254,7 @@ class GameWatcher(QObject):
         game_row = self.storage.create_game(
             match_id=match_id, session=session,
             game_id=info.game_id, platform=platform, queue_id=info.queue_id, champion=champion,
-            riot_id=me_name, puuid=info.puuid or s.puuid, started_at=started.isoformat(timespec="seconds"),
+            riot_id=me_name, puuid=s.puuid, started_at=started.isoformat(timespec="seconds"),
             folder=str(folder), status="recording", api_status="pending",
         )
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -47,7 +48,12 @@ class Settings:
     # Riot API
     region: str = "auto"  # auto, KR, JP1, NA1, EUW1 ...
     riot_id: str = ""  # "이름#태그" (비워두면 클라이언트에서 자동 감지)
-    puuid: str = ""
+    detected_riot_id: str = ""  # 롤 클라이언트에서 감지한 Riot ID (riot_id 가 비었을 때 사용)
+    puuid: str = ""  # Riot API 용 PUUID. 롤 클라이언트의 PUUID 와는 다른 값이다
+
+    @property
+    def effective_riot_id(self) -> str:
+        return self.riot_id or self.detected_riot_id
 
     # 재생
     seek_lead_sec: float = 5.0  # 이벤트 클릭 시 몇 초 전부터 재생할지
@@ -97,7 +103,22 @@ def load_settings(path: Path | None = None) -> Settings:
         log.exception("설정 파일을 읽지 못해 기본값을 사용합니다")
         return Settings()
     known = {f.name for f in fields(Settings)}
-    return Settings(**{k: v for k, v in data.items() if k in known})
+    s = Settings(**{k: v for k, v in data.items() if k in known})
+    if is_client_puuid(s.puuid):
+        s.puuid = ""  # 예전 버전이 저장한 클라이언트 PUUID. Riot API 가 받지 않으므로 다시 조회한다
+    return s
+
+
+_CLIENT_PUUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def is_client_puuid(puuid: str | None) -> bool:
+    """롤 클라이언트(LCU)가 주는 UUID 형식 PUUID 인지.
+
+    Riot API 의 PUUID 는 API 키별로 암호화된 78자 문자열이라, 클라이언트 값을 보내면
+    400 "Exception decrypting" 으로 거절된다.
+    """
+    return bool(puuid) and _CLIENT_PUUID.fullmatch(puuid) is not None
 
 
 def save_settings(settings: Settings, path: Path | None = None) -> None:

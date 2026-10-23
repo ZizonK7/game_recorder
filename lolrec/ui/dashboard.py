@@ -167,7 +167,7 @@ class Dashboard(QWidget):
             match = self.storage.load_match(g.match_id)
             if not match:
                 continue
-            s = analysis.summarize(match, g.puuid or self.settings.puuid, g.riot_id or self.settings.riot_id)
+            s = analysis.summarize(match, g.puuid or self.settings.puuid, g.riot_id or self.settings.effective_riot_id)
             if s is None or (queues and s.queue_id not in queues):
                 continue
             out.append(s)
@@ -275,7 +275,7 @@ class Dashboard(QWidget):
         if match_id:
             match, tl = self.storage.load_match(match_id), self.storage.load_timeline(match_id)
             if match and tl:
-                data = analysis.lane_gold_diff(match, tl, puuid or self.settings.puuid, riot_id or self.settings.riot_id)
+                data = analysis.lane_gold_diff(match, tl, puuid or self.settings.puuid, riot_id or self.settings.effective_riot_id)
         if not data:
             chart.setTitle("골드 차이 - 녹화 탭에서 경기를 선택하세요" if not match_id
                            else "골드 차이 - 이 경기는 API 데이터가 없습니다")

@@ -361,7 +361,7 @@ class MainWindow(QMainWindow):
         from datetime import datetime
 
         out = Path(d) / f"lol_export_{datetime.now():%Y%m%d_%H%M%S}"
-        counts = export_games(self.storage, games, out, self.settings.puuid)
+        counts = export_games(self.storage, games, out, self.settings.puuid, self.settings.effective_riot_id)
         summary = "\n".join(f"  {k}: {v}행" for k, v in counts.items())
         QMessageBox.information(self, "내보내기 완료", f"{len(games)}개 경기를 내보냈습니다.\n{out}\n\n{summary}")
         open_folder(out)

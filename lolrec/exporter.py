@@ -18,6 +18,7 @@ import shutil
 from pathlib import Path
 from typing import Iterable
 
+from .analysis import find_me
 from .events import load_events
 from .storage import GameRow, Storage
 
@@ -53,8 +54,9 @@ def write_csv(path: Path, rows: list[dict]) -> int:
     return len(rows)
 
 
-def participant_rows(match: dict, my_puuid: str = "") -> list[dict]:
+def participant_rows(match: dict, my_puuid: str = "", my_riot_id: str = "") -> list[dict]:
     meta, info = match.get("metadata") or {}, match.get("info") or {}
+    me = find_me(match, my_puuid, my_riot_id)
     rows = []
     for p in info.get("participants") or []:
         base = {
@@ -63,7 +65,7 @@ def participant_rows(match: dict, my_puuid: str = "") -> list[dict]:
             "gameDuration": info.get("gameDuration"),
             "gameVersion": info.get("gameVersion"),
             "queueId": info.get("queueId"),
-            "isMe": bool(my_puuid) and p.get("puuid") == my_puuid,
+            "isMe": p is me,
         }
         rows.append(flatten(p, out=base))
     return rows
@@ -91,7 +93,8 @@ def event_rows(match_id: str, timeline: dict) -> list[dict]:
     return rows
 
 
-def export_games(storage: Storage, games: Iterable[GameRow], out_dir: Path, my_puuid: str = "") -> dict[str, int]:
+def export_games(storage: Storage, games: Iterable[GameRow], out_dir: Path, my_puuid: str = "",
+                 my_riot_id: str = "") -> dict[str, int]:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "raw" / "matches").mkdir(parents=True, exist_ok=True)
     (out_dir / "raw" / "timelines").mkdir(parents=True, exist_ok=True)
@@ -105,7 +108,7 @@ def export_games(storage: Storage, games: Iterable[GameRow], out_dir: Path, my_p
             timeline = storage.load_timeline(g.match_id)
             if match:
                 shutil.copy2(storage.match_json_path(g.match_id), out_dir / "raw" / "matches")
-                participants += participant_rows(match, g.puuid or my_puuid)
+                participants += participant_rows(match, g.puuid or my_puuid, g.riot_id or my_riot_id)
                 teams += team_rows(match)
             if timeline:
                 shutil.copy2(storage.timeline_json_path(g.match_id), out_dir / "raw" / "timelines")

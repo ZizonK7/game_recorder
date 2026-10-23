@@ -134,9 +134,12 @@ class MatchFetcher(QObject):
     def _apply_match(self, gid: int, match: dict, timeline: dict | None) -> None:
         game = self.storage.get_game(gid)
         puuid = (game.puuid if game else "") or self.settings.puuid
-        riot_id = (game.riot_id if game else "") or self.settings.riot_id
+        riot_id = (game.riot_id if game else "") or self.settings.effective_riot_id
         summary = analysis.summarize(match, puuid, riot_id)
         fields = {"api_status": "done"}
+        me = analysis.find_me(match, puuid, riot_id)
+        if me and me.get("puuid") and me["puuid"] != (game.puuid if game else None):
+            fields["puuid"] = me["puuid"]  # 예전 버전이 남긴 클라이언트 PUUID 를 API 값으로 바로잡는다
         info = match.get("info") or {}
         fields["queue_id"] = info.get("queueId")
         fields["duration_sec"] = (game.duration_sec if game and game.duration_sec else
@@ -148,7 +151,6 @@ class MatchFetcher(QObject):
 
         # 녹화가 있으면 timeline 이벤트(와드/아이템/레벨업)를 재생바에 추가
         if game and game.folder and timeline is not None:
-            me = analysis.find_me(match, puuid, riot_id)
             events_file = Path(game.folder) / "events.json"
             if me and events_file.exists():
                 live_events, offset, meta = ev.load_events(events_file)
@@ -172,17 +174,22 @@ class MatchFetcher(QObject):
         if api is None:
             self.error.emit("API 키를 먼저 설정하세요")
             return
+        riot_id = self.settings.effective_riot_id
         puuid = self.settings.puuid
         if not puuid:
-            if not self.settings.riot_id:
+            if not riot_id:
                 self.error.emit("Riot ID(이름#태그)를 설정하거나 롤 클라이언트를 켠 상태에서 한 판 진행해 주세요")
                 return
-            puuid = api.puuid_from_riot_id(self.settings.riot_id)
-            self.settings.puuid = puuid
-            from .config import save_settings
-
-            save_settings(self.settings)
-        ids = api.match_ids(puuid, count=count, queue=queue_id)
+            puuid = self._resolve_puuid(api, riot_id)
+        try:
+            ids = api.match_ids(puuid, count=count, queue=queue_id)
+        except RiotApiError as e:
+            # 다른 API 키로 조회해 둔 PUUID 는 이 키로 해독되지 않는다 (400). Riot ID 로 다시 조회
+            if e.status != 400 or not riot_id:
+                raise
+            log.warning("저장된 PUUID 를 쓸 수 없어 Riot ID 로 다시 조회: %s", e)
+            puuid = self._resolve_puuid(api, riot_id)
+            ids = api.match_ids(puuid, count=count, queue=queue_id)
         added = 0
         for i, mid in enumerate(ids, 1):
             if self._stop.is_set():
@@ -203,7 +210,7 @@ class MatchFetcher(QObject):
 
                 gid = self.storage.create_game(
                     match_id=mid, game_id=info.get("gameId"), platform=mid.split("_")[0],
-                    queue_id=info.get("queueId"), puuid=puuid, riot_id=self.settings.riot_id,
+                    queue_id=info.get("queueId"), puuid=puuid, riot_id=riot_id,
                     started_at=datetime.fromtimestamp(start_ms / 1000).isoformat(timespec="seconds"),
                     status="none", api_status="pending",
                 )
@@ -211,3 +218,11 @@ class MatchFetcher(QObject):
             added += 1
         self.status.emit(f"과거 경기 {added}개 가져오기 완료")
         self.import_finished.emit(added)
+
+    def _resolve_puuid(self, api: RiotApi, riot_id: str) -> str:
+        from .config import save_settings
+
+        puuid = api.puuid_from_riot_id(riot_id)
+        self.settings.puuid = puuid
+        save_settings(self.settings)
+        return puuid

@@ -175,7 +175,8 @@ class SettingsDialog(QDialog):
         self.region.setCurrentIndex(max(0, idx))
         f.addRow("서버", self.region)
         self.riot_id = QLineEdit(s.riot_id)
-        self.riot_id.setPlaceholderText("이름#태그 (비워두면 클라이언트에서 자동 감지)")
+        self.riot_id.setPlaceholderText("이름#태그 (비워두면 클라이언트에서 자동 감지"
+                                        + (f": {s.detected_riot_id})" if s.detected_riot_id else ")"))
         f.addRow("Riot ID", self.riot_id)
         self.puuid_label = QLabel(s.puuid or "(아직 없음 - 게임을 한 판 하거나 Riot ID 입력 후 과거 경기 가져오기)")
         self.puuid_label.setObjectName("muted")
