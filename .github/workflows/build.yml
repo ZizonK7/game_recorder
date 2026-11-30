@@ -12,7 +12,9 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # ubuntu-latest(26.04, ffmpeg 8 + PipeWire) 에서는 headless 로 QMediaPlayer 를 만들면 세그폴트가 난다.
+    # 앱은 Windows 용이므로 Qt 멀티미디어가 동작하는 24.04 에 고정.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
