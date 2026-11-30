@@ -129,12 +129,12 @@ class SettingsDialog(QDialog):
             self.position.addItem(v, k)
         self.position.setCurrentIndex(list(POSITIONS).index(s.replay_overlay_position)
                                       if s.replay_overlay_position in POSITIONS else 0)
-        f.addRow("창 위치", self.position)
+        f.addRow("처음 창 위치", self.position)
         self.scale = QSpinBox()
         self.scale.setRange(15, 70)
         self.scale.setSuffix(" % (화면 너비 대비)")
         self.scale.setValue(int(s.replay_overlay_scale * 100))
-        f.addRow("창 크기", self.scale)
+        f.addRow("처음 창 크기", self.scale)
         self.close_respawn = QCheckBox("부활하면 리플레이 창 자동 닫기")
         self.close_respawn.setChecked(s.replay_close_on_respawn)
         f.addRow(self.close_respawn)
@@ -145,7 +145,9 @@ class SettingsDialog(QDialog):
         f.addRow("리플레이 소리", self.replay_vol)
         note = QLabel("리플레이 창은 '테두리 없는 창 모드'에서 게임 위에 표시됩니다.\n"
                       "전체 화면 모드에서는 보이지 않지만, 녹화 목록에서 데스 장면으로 바로 이동할 수 있습니다.\n"
-                      "리플레이 창은 녹화 영상에 찍히지 않고, 클릭이 게임으로 그대로 전달됩니다.")
+                      "리플레이 창은 제목 줄을 끌어서 옮기고 오른쪽 아래 모서리로 크기를 바꿀 수 있으며,\n"
+                      "옮긴 위치는 다음 리플레이에도 유지됩니다 (위치/크기 설정을 바꾸면 초기화).\n"
+                      "창을 눌러도 키보드 입력은 게임으로 가고, 리플레이 창은 녹화 영상에 찍히지 않습니다.")
         note.setObjectName("muted")
         f.addRow(note)
         return w
@@ -238,8 +240,11 @@ class SettingsDialog(QDialog):
         s.death_replay_enabled = self.replay_on.isChecked()
         s.replay_before_sec = self.before.value()
         s.replay_after_sec = self.after.value()
-        s.replay_overlay_position = self.position.currentData()
-        s.replay_overlay_scale = self.scale.value() / 100
+        position, scale = self.position.currentData(), self.scale.value() / 100
+        if position != s.replay_overlay_position or scale != s.replay_overlay_scale:
+            s.replay_overlay_rect = []  # 위치/크기 설정을 바꾸면 끌어서 옮겨 둔 위치 대신 새 설정을 쓴다
+        s.replay_overlay_position = position
+        s.replay_overlay_scale = scale
         s.replay_close_on_respawn = self.close_respawn.isChecked()
         s.replay_volume = self.replay_vol.value() / 100
         new_riot_id = self.riot_id.text().strip()

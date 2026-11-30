@@ -40,7 +40,9 @@ class TimelineBar(QWidget):
         self.events: list[GameEvent] = []
         self.visible_types: set[str] = set()
         self._hover_x: float | None = None
-        self._dragging = False
+        # 끄는 중인 위치. 재생 중에는 영상이 계속 현재 위치를 보내오므로 재생 위치(position)와 따로 둔다.
+        # (같은 값을 쓰면 놓는 순간 끌던 위치가 재생 위치로 덮여서 이동이 안 된다)
+        self._drag_t: float | None = None
 
     # ------------------------------------------------------------------ data
     def set_events(self, events: list[GameEvent], visible: set[str]) -> None:
@@ -58,7 +60,7 @@ class TimelineBar(QWidget):
 
     def set_position(self, sec: float) -> None:
         self.position = sec
-        if not self._dragging:
+        if self._drag_t is None:
             self.update()
 
     def shown_events(self) -> list[GameEvent]:
@@ -114,8 +116,9 @@ class TimelineBar(QWidget):
         path = QPainterPath()
         path.addRoundedRect(track, 4, 4)
         p.fillPath(path, QColor(theme.TRACK))
+        shown_pos = self._drag_t if self._drag_t is not None else self.position
         if self.duration > 0:
-            done = QRectF(track.left(), track.top(), self._x_for(self.position) - track.left(), track.height())
+            done = QRectF(track.left(), track.top(), self._x_for(shown_pos) - track.left(), track.height())
             path2 = QPainterPath()
             path2.addRoundedRect(done, 4, 4)
             p.fillPath(path2, QColor(theme.ACCENT))
@@ -134,13 +137,13 @@ class TimelineBar(QWidget):
             p.drawLine(QPointF(r.center().x(), r.bottom()), QPointF(r.center().x(), track.top()))
 
         # 재생 위치
-        x = self._x_for(self.position)
+        x = self._x_for(shown_pos)
         p.setPen(QPen(QColor(theme.TEXT), 2))
         p.drawLine(QPointF(x, self.PAD - 4), QPointF(x, track.bottom() + 3))
 
         # 시간 표시
         p.setPen(QColor(theme.TEXT_MUTED))
-        p.drawText(QRectF(track.left(), track.bottom() + 2, 80, 14), Qt.AlignLeft, fmt_time(self.position))
+        p.drawText(QRectF(track.left(), track.bottom() + 2, 80, 14), Qt.AlignLeft, fmt_time(shown_pos))
         p.drawText(QRectF(track.right() - 80, track.bottom() + 2, 80, 14), Qt.AlignRight, fmt_time(self.duration))
 
         # 마우스 위치 시간
@@ -159,14 +162,13 @@ class TimelineBar(QWidget):
         if hit is not None:
             self.event_clicked.emit(hit)
             return
-        self._dragging = True
-        self.position = self._t_for(e.position().x())
+        self._drag_t = self._t_for(e.position().x())
         self.update()
 
     def mouseMoveEvent(self, e: QMouseEvent):
         self._hover_x = e.position().x()
-        if self._dragging:
-            self.position = self._t_for(e.position().x())
+        if self._drag_t is not None:
+            self._drag_t = self._t_for(e.position().x())
         hit = self._event_at(e.position())
         if hit is not None:
             QToolTip.showText(e.globalPosition().toPoint(), f"{fmt_time(hit.video_time or 0)}  {hit.label}", self)
@@ -177,9 +179,12 @@ class TimelineBar(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, e: QMouseEvent):
-        if self._dragging:
-            self._dragging = False
-            self.seek_requested.emit(self.position)
+        if self._drag_t is not None:
+            t = self._t_for(e.position().x())
+            self._drag_t = None
+            self.position = t  # 영상이 새 위치를 보내오기 전까지 되돌아가 보이지 않게
+            self.seek_requested.emit(t)
+            self.update()
 
     def leaveEvent(self, _):
         self._hover_x = None

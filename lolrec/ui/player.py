@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl, Signal
@@ -39,6 +40,8 @@ class PlayerView(QWidget):
         self.seek_lead = seek_lead
         self.events: list[GameEvent] = []
         self.visible: set[str] = set(DEFAULT_VISIBLE)
+        # 마지막으로 옮긴 위치(초)와 시각. 옮긴 직후 영상이 잠깐 보내는 이전 위치로 재생바가 되돌아가지 않게
+        self._seek_target: tuple[float, float] | None = None
 
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -225,6 +228,8 @@ class PlayerView(QWidget):
     def seek(self, sec: float) -> None:
         dur = self.player.duration() / 1000.0
         sec = max(0.0, min(sec, dur if dur > 0 else sec))
+        self._seek_target = (sec, time.monotonic())
+        self.timeline.set_position(sec)
         self.player.setPosition(int(sec * 1000))
 
     def jump_to_event(self, e: GameEvent | None) -> None:
@@ -253,6 +258,12 @@ class PlayerView(QWidget):
             self.player.play()
 
     def _on_position(self, ms: int) -> None:
+        if self._seek_target is not None:
+            target, at = self._seek_target
+            if abs(ms / 1000.0 - target) <= 1.5 or time.monotonic() - at > 1.0:
+                self._seek_target = None
+            else:
+                return  # 아직 옮기기 전 위치
         self.timeline.set_position(ms / 1000.0)
         self.time_label.setText(f"{fmt_time(ms / 1000)} / {fmt_time(self.player.duration() / 1000)}")
 

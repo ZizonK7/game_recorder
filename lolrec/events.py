@@ -40,11 +40,8 @@ EVENT_TYPES: dict[str, tuple[str, str]] = {
     "game_end": ("게임 종료", "#ffffff"),
 }
 
-# 기본으로 재생바에 보이는 종류 (와드/아이템은 너무 많아서 기본 숨김)
-DEFAULT_VISIBLE = {
-    "kill", "death", "assist", "multikill", "first_blood", "ace",
-    "dragon", "baron", "herald", "atakhan", "turret", "inhibitor", "game_end",
-}
+# 기본으로 재생바에 보이는 종류: 내 킬/데스만 (나머지는 재생바 아래 체크박스로 켠다)
+DEFAULT_VISIBLE = {"kill", "death"}
 
 
 @dataclass

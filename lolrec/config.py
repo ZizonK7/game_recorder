@@ -42,6 +42,7 @@ class Settings:
     replay_after_sec: float = 2.0
     replay_overlay_position: str = "top-center"  # top-left/top-center/top-right/bottom-left/bottom-right
     replay_overlay_scale: float = 0.35  # 화면 너비 대비
+    replay_overlay_rect: list = field(default_factory=list)  # 사용자가 옮긴 창 [x, y, w, h]. 비면 위치/크기 설정 사용
     replay_close_on_respawn: bool = True
     replay_volume: float = 0.0  # 게임 소리와 겹치지 않도록 기본 음소거
 
