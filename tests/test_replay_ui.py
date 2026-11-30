@@ -1,7 +1,8 @@
 """데스 리플레이 창(옮기기/재생바)과 녹화 재생바 이동 회귀 테스트 (offscreen Qt)."""
 
-from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtCore import QObject, QPoint, QPointF, Qt, Signal
 from PySide6.QtGui import QMouseEvent
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import QApplication
 
 from lolrec.config import Settings
@@ -57,13 +58,52 @@ def test_default_markers_are_only_my_kills_and_deaths():
     assert DEFAULT_VISIBLE == {"kill", "death"}
 
 
+class FakePlayer(QObject):
+    """QMediaPlayer 대역. 멀티미디어 백엔드가 없는 CI(리눅스 headless)에서 진짜 플레이어를 만들면
+    프로세스가 죽을 수 있어서, 창 동작만 확인하는 이 테스트에서는 쓰지 않는다."""
+
+    PlayingState = QMediaPlayer.PlayingState
+    PausedState = QMediaPlayer.PausedState
+    StoppedState = QMediaPlayer.StoppedState
+    LoadedMedia = QMediaPlayer.LoadedMedia
+    BufferedMedia = QMediaPlayer.BufferedMedia
+    EndOfMedia = QMediaPlayer.EndOfMedia
+
+    mediaStatusChanged = Signal(object)
+    positionChanged = Signal(int)
+    playbackStateChanged = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pos_ms = 0
+        self.state = self.StoppedState
+        self.seeks: list[int] = []
+
+    def setAudioOutput(self, _): pass
+    def setVideoOutput(self, _): pass
+    def setSource(self, _): pass
+    def play(self): self.state = self.PlayingState
+    def pause(self): self.state = self.PausedState
+    def stop(self): self.state = self.StoppedState
+    def playbackState(self): return self.state
+    def position(self): return self.pos_ms
+
+    def setPosition(self, ms):
+        self.pos_ms = ms
+        self.seeks.append(ms)
+
+
+class FakeAudio(QObject):
+    def setVolume(self, _): pass
+
+
 def _overlay(monkeypatch, **kw):
     saved = []
     monkeypatch.setattr(ov, "save_settings", lambda s: saved.append(list(s.replay_overlay_rect)))
+    monkeypatch.setattr(ov, "QMediaPlayer", FakePlayer)
+    monkeypatch.setattr(ov, "QAudioOutput", FakeAudio)
     s = Settings(**kw)
     o = ov.ReplayOverlay(s)
-    monkeypatch.setattr(o.player, "play", lambda: None)
-    monkeypatch.setattr(o.player, "setSource", lambda url: None)
     return o, s, saved
 
 
@@ -77,8 +117,7 @@ def test_overlay_accepts_mouse_and_does_not_take_focus(qapp, monkeypatch):
 
 def test_overlay_slider_covers_replay_range_and_seeks(qapp, monkeypatch):
     o, _, _ = _overlay(monkeypatch)
-    positions = []
-    monkeypatch.setattr(o.player, "setPosition", positions.append)
+    positions = o.player.seeks
     o.play_clip("clip.mp4", 1.5, 10.0)
     assert (o.slider.minimum(), o.slider.maximum()) == (0, 10000)  # 영상이 나오는 시점부터 구간 끝까지
 
@@ -120,3 +159,18 @@ def test_overlay_ignores_offscreen_saved_position(qapp, monkeypatch):
     screen = QApplication.primaryScreen().geometry()
     assert screen.contains(QPoint(o.geometry().center().x(), o.y() + 10))
     o.finish()
+
+
+def test_overlay_pauses_at_end_and_replays_from_start(qapp, monkeypatch):
+    o, _, _ = _overlay(monkeypatch)
+    o.play_clip("clip.mp4", 1.5, 10.0)
+    o._on_media_status(FakePlayer.LoadedMedia)  # 시작 위치(1.5초)로 이동
+    assert o.player.seeks[-1] == 1500
+    o.player.positionChanged.emit(11600)  # 구간 끝(11.5초)을 넘음
+    assert o.player.state == FakePlayer.PausedState
+    assert o.isVisible()  # 끝나도 창은 남아 있다
+    o.player.pos_ms = 11600
+    o.toggle_play()
+    assert o.player.seeks[-1] == 1500 and o.player.state == FakePlayer.PlayingState
+    o.finish()
+    assert not o.isVisible()
