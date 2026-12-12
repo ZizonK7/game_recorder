@@ -209,7 +209,7 @@ def test_finalize_without_space_keeps_segments_and_retries(tmp_path, monkeypatch
     monkeypatch.setattr(watcher_mod, "free_bytes", lambda p: 10 ** 12)
     monkeypatch.setattr(watcher_mod, "ffmpeg_path", lambda: Path("ffmpeg"))
 
-    def fake_concat(ffmpeg, segs, out, timeout=600):
+    def fake_concat(ffmpeg, segs, out, timeout=600, durations=None):
         out.write_bytes(b"mp4")
         return True
 

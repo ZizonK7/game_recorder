@@ -2,6 +2,8 @@
 
   * 죽으면 자동으로 떠서 재생한다. 창은 끌어서 옮기고 오른쪽 아래 모서리로 크기를 바꿀 수 있으며,
     옮긴 위치/크기는 기억한다 (상점 등 게임 UI 를 가리면 치워 둘 수 있게).
+  * 게임 화면 밖(다른 모니터)에도 둘 수 있다. 게임이 커서를 게임 화면 안에 가둬 두므로 끄는 동안만
+    가둔 것을 풀고 놓으면 되돌린다. 제목 줄의 ⇆ 단추는 창을 다음 모니터로 바로 보낸다.
   * 재생바로 리플레이 구간 안에서 원하는 시점으로 옮기고, 일시정지/다시 재생할 수 있다.
   * 항상 위, 테두리 없음, 포커스를 가져가지 않음(WS_EX_NOACTIVATE) -> 창을 눌러도 키보드 입력은 게임으로 간다
   * 화면 캡처에서 제외(WDA_EXCLUDEFROMCAPTURE) -> 리플레이 창이 녹화 영상에 찍히지 않음
@@ -11,6 +13,7 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import logging
 import os
 
@@ -32,7 +35,50 @@ GWL_EXSTYLE = -20
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
 
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
+
 MIN_W, MIN_H = 240, 170
+
+
+def _release_cursor_clip() -> "ctypes.wintypes.RECT | None":
+    """게임이 커서를 가둬 둔 영역(ClipCursor)이 있으면 풀고 그 영역을 돌려준다. 없으면 None."""
+    if os.name != "nt":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        r = ctypes.wintypes.RECT()
+        if not user32.GetClipCursor(ctypes.byref(r)):
+            return None
+        vx, vy, vw, vh = (user32.GetSystemMetrics(i) for i in (
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN))
+        if r.left <= vx and r.top <= vy and r.right >= vx + vw and r.bottom >= vy + vh:
+            return None  # 가둬 두지 않음 (온 화면)
+        user32.ClipCursor(None)
+        return r
+    except Exception:
+        log.debug("커서 영역 풀기 실패", exc_info=True)
+        return None
+
+
+def _restore_cursor_clip(r) -> None:
+    if r is None or os.name != "nt":
+        return
+    try:
+        ctypes.windll.user32.ClipCursor(ctypes.byref(r))
+    except Exception:
+        log.debug("커서 영역 되돌리기 실패", exc_info=True)
+
+
+def map_rect_to_screen(rect: QRect, src: QRect, dst: QRect) -> QRect:
+    """rect 를 src 화면에서의 상대 위치를 살려 dst 화면으로 옮긴다 (dst 안에 다 들어오게)."""
+    w, h = min(rect.width(), dst.width()), min(rect.height(), dst.height())
+    fx = min(max((rect.center().x() - src.left()) / max(1, src.width()), 0.0), 1.0)
+    fy = min(max((rect.center().y() - src.top()) / max(1, src.height()), 0.0), 1.0)
+    x = int(dst.left() + fx * dst.width() - w / 2)
+    y = int(dst.top() + fy * dst.height() - h / 2)
+    x = min(max(x, dst.left()), dst.left() + dst.width() - w)
+    y = min(max(y, dst.top()), dst.top() + dst.height() - h)
+    return QRect(x, y, w, h)
 
 
 class SeekSlider(QSlider):
@@ -59,20 +105,27 @@ class _DragHandle(QLabel):
         super().__init__(text)
         self.overlay = overlay
         self._grab: QPoint | None = None
+        self._clip = None  # 끄는 동안 풀어 둔 게임의 커서 가둠 영역
         self.setCursor(Qt.SizeAllCursor)
         self.setToolTip("끌어서 옮기기")
 
     def mousePressEvent(self, e: QMouseEvent):
         if e.button() == Qt.LeftButton:
             self._grab = e.globalPosition().toPoint() - self.overlay.frameGeometry().topLeft()
+            # 게임이 커서를 게임 화면 안에 가둬 두면 창도 그 밖으로 못 옮긴다 -> 끄는 동안만 푼다
+            self._clip = _release_cursor_clip()
 
     def mouseMoveEvent(self, e: QMouseEvent):
         if self._grab is not None:
+            if self._clip is not None:
+                _release_cursor_clip()  # 끄는 도중 게임이 다시 가두면 또 푼다
             self.overlay.move(e.globalPosition().toPoint() - self._grab)
 
     def mouseReleaseEvent(self, e: QMouseEvent):
         if self._grab is not None:
             self._grab = None
+            _restore_cursor_clip(self._clip)  # 게임 조작은 원래대로
+            self._clip = None
             self.overlay.remember_geometry()
 
 
@@ -93,6 +146,9 @@ class ReplayOverlay(QWidget):
         # 제목 줄: 끌어서 옮기기 + 닫기
         self.label = _DragHandle("✥  데스 리플레이", self)
         self.label.setStyleSheet("padding: 3px 8px; font-weight: 600;")
+        self.btn_screen = QPushButton("⇆")
+        self.btn_screen.setToolTip("다음 모니터로 보내기")
+        self.btn_screen.clicked.connect(self.move_to_next_screen)
         self.btn_close = QPushButton("✕")
         self.btn_close.setToolTip("닫기")
         self.btn_close.clicked.connect(self.finish)
@@ -102,6 +158,7 @@ class ReplayOverlay(QWidget):
         hl.setContentsMargins(0, 0, 0, 0)
         hl.setSpacing(0)
         hl.addWidget(self.label, 1)
+        hl.addWidget(self.btn_screen)
         hl.addWidget(self.btn_close)
 
         self.video = QVideoWidget(self)
@@ -166,6 +223,7 @@ class ReplayOverlay(QWidget):
         self._update_time(0.0)
         if not self.isVisible():
             self._place()
+        self.btn_screen.setVisible(len(QGuiApplication.screens()) > 1)
         self.audio.setVolume(self.settings.replay_volume)
         self._pending_seek = self._start
         self.player.setSource(QUrl.fromLocalFile(path))
@@ -187,6 +245,21 @@ class ReplayOverlay(QWidget):
         if self.player.position() / 1000.0 >= self._end - 0.05:
             self._seek(0.0)  # 끝까지 봤으면 처음부터
         self.player.play()
+
+    def move_to_next_screen(self) -> None:
+        """창을 다음 모니터의 같은 자리쯤으로 보낸다 (커서를 게임 밖으로 못 꺼낼 때도 옮길 수 있게)."""
+        screens = QGuiApplication.screens()
+        if len(screens) < 2:
+            return
+        cur = QGuiApplication.screenAt(self.geometry().center()) or self.screen()
+        idx = screens.index(cur) if cur in screens else 0
+        dst = screens[(idx + 1) % len(screens)]
+        self._placing = True
+        try:
+            self.setGeometry(map_rect_to_screen(self.geometry(), cur.geometry(), dst.availableGeometry()))
+        finally:
+            self._placing = False
+        self.remember_geometry()
 
     def remember_geometry(self) -> None:
         """사용자가 옮기거나 크기를 바꾼 창 위치를 다음 리플레이에도 쓰도록 저장."""

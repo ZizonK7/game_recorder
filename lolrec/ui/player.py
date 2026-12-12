@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 
@@ -15,9 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 from ..events import DEFAULT_VISIBLE, EVENT_TYPES, GameEvent, load_events
+from ..paths import ffmpeg_path
+from ..recorder.ffmpeg import probe_stream_durations
 from .timeline import TimelineBar, fmt_time
 
 FILTER_COLUMNS = 4  # 이벤트 종류 필터 한 줄에 몇 개
+# 영상 트랙이 소리보다 이만큼(초) 넘게 짧으면 화면 캡처가 끊긴 녹화로 본다
+VIDEO_CUT_SECONDS = 3.0
 
 
 def _dot_icon(color: str) -> QIcon:
@@ -34,6 +39,7 @@ def _dot_icon(color: str) -> QIcon:
 
 class PlayerView(QWidget):
     status = Signal(str)
+    _video_end_found = Signal(str, float)  # 영상 파일, 화면이 끝나는 위치(초)
 
     def __init__(self, seek_lead: float = 5.0, parent=None):
         super().__init__(parent)
@@ -54,6 +60,14 @@ class PlayerView(QWidget):
 
         self.title = QLabel("녹화를 선택하세요")
         self.title.setStyleSheet("font-size: 15px; font-weight: 600;")
+        # 예전 버전에서 화면 캡처가 끊겨 소리만 녹화된 영상: 그 구간에서는 화면이 멈춰 있는 이유를 알린다
+        self._source = ""
+        self._video_end: float | None = None
+        self._video_end_found.connect(self._on_video_end_found)
+        self.notice = QLabel()
+        self.notice.setWordWrap(True)
+        self.notice.setStyleSheet("color: #f0b429;")
+        self.notice.hide()
 
         self.timeline = TimelineBar(self)
         self.timeline.seek_requested.connect(self.seek)
@@ -130,6 +144,7 @@ class PlayerView(QWidget):
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
         lv.addWidget(self.title)
+        lv.addWidget(self.notice)
         lv.addWidget(self.video, 1)
         lv.addWidget(self.timeline)
         lv.addLayout(controls)
@@ -185,12 +200,40 @@ class PlayerView(QWidget):
         self.events = sorted((e for e in self.events if e.video_time is not None), key=lambda e: e.video_time)
         self.timeline.set_events(self.events, self.visible)
         self._fill_list()
+        self._source, self._video_end = str(video) if video else "", None
+        self.notice.hide()
         if video and video.exists():
             self.player.setSource(QUrl.fromLocalFile(str(video)))
             self.player.pause()  # 첫 프레임 표시
+            self._probe_video_end(video)
         else:
             self.player.setSource(QUrl())
             self.timeline.set_duration(0)
+
+    def _probe_video_end(self, video: Path) -> None:
+        ffmpeg = ffmpeg_path()
+        if ffmpeg is None:
+            return
+
+        def work():
+            d = probe_stream_durations(ffmpeg, video)
+            v, a = d.get("video"), d.get("audio")
+            if v is not None and a is not None and a - v > VIDEO_CUT_SECONDS:
+                self._video_end_found.emit(str(video), v)
+
+        threading.Thread(target=work, daemon=True, name="probe-video").start()
+
+    def _on_video_end_found(self, source: str, end: float) -> None:
+        if source == self._source:
+            self._video_end = end
+            self._update_notice(self.current())
+
+    def _update_notice(self, sec: float) -> None:
+        cut = self._video_end is not None and sec >= self._video_end - 0.5
+        if cut:
+            self.notice.setText(f"⚠ 이 녹화는 {fmt_time(self._video_end)} 이후 화면이 녹화되지 않았습니다 "
+                                "(녹화 중 화면 캡처가 끊김). 소리만 재생됩니다.")
+        self.notice.setVisible(cut)
 
     def reload_events(self, events_file: Path | None, title: str) -> None:
         """재생 위치/상태는 그대로 두고 제목과 이벤트만 다시 읽는다 (타임라인 이벤트 추가 등)."""
@@ -203,6 +246,8 @@ class PlayerView(QWidget):
     def unload(self) -> None:
         self.player.stop()
         self.player.setSource(QUrl())
+        self._source, self._video_end = "", None
+        self.notice.hide()
 
     def _fill_list(self) -> None:
         self.event_list.clear()
@@ -230,6 +275,8 @@ class PlayerView(QWidget):
         sec = max(0.0, min(sec, dur if dur > 0 else sec))
         self._seek_target = (sec, time.monotonic())
         self.timeline.set_position(sec)
+        if self._video_end is not None:
+            self._update_notice(sec)
         self.player.setPosition(int(sec * 1000))
 
     def jump_to_event(self, e: GameEvent | None) -> None:
@@ -265,6 +312,8 @@ class PlayerView(QWidget):
             else:
                 return  # 아직 옮기기 전 위치
         self.timeline.set_position(ms / 1000.0)
+        if self._video_end is not None:
+            self._update_notice(ms / 1000.0)
         self.time_label.setText(f"{fmt_time(ms / 1000)} / {fmt_time(self.player.duration() / 1000)}")
 
     def _on_duration(self, ms: int) -> None:

@@ -25,6 +25,7 @@ from .paths import audio_helper_path, ffmpeg_path
 from .recorder.audio import GameAudioCapture
 from .recorder.ffmpeg import (
     PIPELINE_REVISION, FfmpegRecorder, Pipeline, RecorderConfig, build_replay_clip, concat_segments,
+    gap_durations, read_all_segments,
     detect_pipeline, probe_duration, target_size,
 )
 from .riot.api import match_id_for, normalize_platform
@@ -259,14 +260,18 @@ class GameWatcher(QObject):
         )
 
         # 게임 소리 캡처 (실패해도 영상은 녹화)
-        audio: GameAudioCapture | None = None
         helper = audio_helper_path()
-        pid = game_pid()
-        if s.record_game_audio and helper and pid:
-            audio = GameAudioCapture(helper, pid)
-            if not audio.start():
-                self.error.emit("게임 소리 캡처를 시작하지 못해 영상만 녹화합니다")
-                audio = None
+
+        def start_audio() -> GameAudioCapture | None:
+            pid = game_pid()
+            if not (s.record_game_audio and helper and pid):
+                return None
+            cap = GameAudioCapture(helper, pid)
+            return cap if cap.start() else None
+
+        audio = start_audio()
+        if audio is None and s.record_game_audio and helper and game_pid():
+            self.error.emit("게임 소리 캡처를 시작하지 못해 영상만 녹화합니다")
 
         recorder = FfmpegRecorder(
             RecorderConfig(ffmpeg, pipeline, s.monitor_index, s.fps, audio.pipe_name if audio else None),
@@ -287,13 +292,37 @@ class GameWatcher(QObject):
         death_count = 0
         dead = False
         last_space_check = time.monotonic()
+        restarts = 0  # 화면 캡처가 끊겨 녹화를 다시 띄운 횟수
+        streak = 0  # 연달아 다시 띄운 횟수 (계속 실패하면 점점 늦게 다시 시도)
+        next_restart = 0.0
+        last_restart_at = 0.0
 
         try:
             while not self._stop.is_set():
                 time.sleep(self.POLL_SEC)
-                if not recorder.is_running():
-                    self.error.emit("녹화 프로세스가 예기치 않게 종료되었습니다 (ffmpeg.log 확인)")
-                    break
+                exited = not recorder.is_running()
+                if exited or recorder.video_stalled():
+                    # 화면 모드 전환·UAC·잠금 화면 등으로 화면 캡처가 끊기면 FFmpeg 이 죽거나 소리만 녹화한다
+                    # -> 게임이 계속되는 동안은 같은 폴더에 이어서 다시 녹화한다
+                    if game_ended_at or game_pid() is None:
+                        break
+                    now = time.monotonic()
+                    if now >= next_restart:
+                        log.warning("화면 녹화가 %s - 다시 시작 (%d번째)",
+                                    "종료됨" if exited else "멈춤", restarts + 1)
+                        recorder.stop()
+                        if audio:
+                            audio.stop()
+                        audio = start_audio()
+                        recorder.restart(audio.pipe_name if audio else None)
+                        restarts += 1
+                        streak += 1
+                        last_restart_at = now
+                        next_restart = now + min(30.0, 2.0 * streak)
+                        self.status_changed.emit(f"녹화 중 - {champion} [{pipeline.name}] "
+                                                 f"(화면 캡처가 끊겨 다시 연결: {restarts}회)")
+                elif streak and time.monotonic() - last_restart_at > 60:
+                    streak, next_restart = 0, 0.0  # 한동안 잘 녹화되면 다음 끊김은 바로 다시 시작
                 if time.monotonic() - last_space_check > 15:
                     last_space_check = time.monotonic()
                     free = free_bytes(folder)
@@ -452,7 +481,7 @@ class GameWatcher(QObject):
                 self.error.emit("디스크 공간이 부족해 영상을 합치지 못했습니다. 녹화 조각은 보존했습니다.")
                 self.recording_finished.emit(game_row)
             else:
-                ok = concat_segments(ffmpeg, segs, video)
+                ok = concat_segments(ffmpeg, segs, video, durations=gap_durations(read_all_segments(seg_dir)))
                 duration = probe_duration(ffmpeg, video) if ok else None
                 visible = []
                 for e in collected:

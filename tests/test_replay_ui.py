@@ -174,3 +174,69 @@ def test_overlay_pauses_at_end_and_replays_from_start(qapp, monkeypatch):
     assert o.player.seeks[-1] == 1500 and o.player.state == FakePlayer.PlayingState
     o.finish()
     assert not o.isVisible()
+
+
+def test_map_rect_to_other_screen_keeps_relative_place_and_fits():
+    from PySide6.QtCore import QRect
+    left, right = QRect(0, 0, 1920, 1080), QRect(1920, 0, 1280, 720)
+    r = ov.map_rect_to_screen(QRect(1500, 50, 600, 400), left, right)
+    assert right.contains(r) and (r.width(), r.height()) == (600, 400)
+    assert r.right() == right.right()  # 오른쪽 위에 있던 창은 다음 화면에서도 오른쪽 위
+    big = ov.map_rect_to_screen(QRect(0, 0, 1900, 1000), left, right)
+    assert right.contains(big)  # 더 작은 화면이면 줄여서 넣는다
+
+
+def test_overlay_screen_button_hidden_with_one_monitor(qapp, monkeypatch):
+    o, s, saved = _overlay(monkeypatch)
+    o.play_clip("clip.mp4", 0.0, 10.0)
+    assert o.btn_screen.isHidden() == (len(QApplication.screens()) < 2)
+    before = o.geometry()
+    o.move_to_next_screen()  # 모니터가 하나면 그대로
+    if len(QApplication.screens()) < 2:
+        assert o.geometry() == before
+    o.finish()
+
+
+def test_overlay_drag_restores_cursor_clip(qapp, monkeypatch):
+    o, _, _ = _overlay(monkeypatch)
+    calls = []
+    monkeypatch.setattr(ov, "_release_cursor_clip", lambda: calls.append("release") or "clip")
+    monkeypatch.setattr(ov, "_restore_cursor_clip", lambda r: calls.append(("restore", r)))
+    o.play_clip("clip.mp4", 0.0, 10.0)
+    h, p = o.label, QPointF(5, 5)
+    h.mousePressEvent(QMouseEvent(QMouseEvent.MouseButtonPress, p, p, p, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+    h.mouseMoveEvent(QMouseEvent(QMouseEvent.MouseMove, p, p, p + QPointF(3000, 0), Qt.NoButton, Qt.LeftButton,
+                                 Qt.NoModifier))
+    h.mouseReleaseEvent(QMouseEvent(QMouseEvent.MouseButtonRelease, p, p, p, Qt.LeftButton, Qt.NoButton,
+                                    Qt.NoModifier))
+    assert calls == ["release", "release", ("restore", "clip")]  # 끄는 동안만 풀고 놓으면 되돌린다
+    o.finish()
+
+
+def test_player_notice_when_video_track_ends_early(qapp, monkeypatch, tmp_path):
+    """화면 캡처가 끊겨 소리만 남은 구간으로 옮기면 화면이 멈춘 이유를 알린다."""
+    from lolrec.ui import player as pl
+
+    class FakeMainPlayer(FakePlayer):
+        durationChanged = Signal(int)
+        def duration(self): return 600_000
+        def setPlaybackRate(self, _): pass
+
+    monkeypatch.setattr(pl, "QMediaPlayer", FakeMainPlayer)
+    monkeypatch.setattr(pl, "QAudioOutput", FakeAudio)
+    monkeypatch.setattr(pl, "ffmpeg_path", lambda: None)  # 실제 ffprobe 는 부르지 않는다
+    v = pl.PlayerView()
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"x")
+    v.load(video, None, "test")
+    v._on_video_end_found(str(tmp_path / "other.mp4"), 100.0)  # 다른 영상의 결과는 무시
+    assert v._video_end is None
+    v._on_video_end_found(str(video), 100.0)
+    v.seek(50)
+    assert v.notice.isHidden()
+    v.seek(200)
+    assert not v.notice.isHidden() and "1:40" in v.notice.text()
+    v.seek(10)
+    assert v.notice.isHidden()
+    v.load(video, None, "test")  # 다시 열면 초기화
+    assert v._video_end is None and v.notice.isHidden()
