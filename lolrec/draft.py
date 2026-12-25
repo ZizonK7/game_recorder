@@ -39,7 +39,8 @@ class Slot:
     locked: bool = False
     active: str = ""        # 지금 차례면 "pick" / "ban"
     is_me: bool = False
-    order: int = 0          # 몇 번째 픽인지 (0 = 모름)
+    order: int = 0          # 몇 번째로 뽑힌 챔피언인지 (0 = 아직이거나 모름)
+    turn: int = 0           # 아직 안 뽑았으면 몇 번째로 뽑을 차례인지 (픽 순서를 바꾸면 달라진다)
 
 
 @dataclass
@@ -53,6 +54,7 @@ class Draft:
     steps: list[dict] = field(default_factory=list)       # 끝난 순서대로 {"team", "type", "champion"}
     time_left: float = 0.0
     time_total: float = 0.0
+    pickable: list[int] = field(default_factory=list)     # 내가 고를 수 있는 챔피언 (비면 모름). 저장하지 않음
 
     @property
     def me(self) -> Slot | None:
@@ -86,6 +88,8 @@ def parse_session(session: dict, now_ms: float | None = None) -> Draft:
     bans: dict[str, list[int]] = {MINE: [], THEIRS: []}
     active: dict[int, str] = {}
     locked: set[int] = set()
+    turns: dict[int, int] = {}
+    pick_no = 0
     has_pick_actions = False
     for group in session.get("actions") or []:
         group = [a for a in group or [] if isinstance(a, dict) and a.get("type") in ("ban", "pick")]
@@ -99,6 +103,9 @@ def parse_session(session: dict, now_ms: float | None = None) -> Draft:
             if not done and a.get("isInProgress"):
                 active[cell] = kind
             if kind == "pick":
+                pick_no += 1
+                if not done:
+                    turns.setdefault(cell, pick_no)
                 if done:
                     locked.add(cell)
                     if champ > 0:
@@ -129,7 +136,7 @@ def parse_session(session: dict, now_ms: float | None = None) -> Draft:
             champ = max(0, int(p.get("championPickIntent") or 0))
         return Slot(cell=cell, position=(p.get("assignedPosition") or "").lower(), champion=max(0, champ),
                     locked=done and champ > 0, active=active.get(cell, ""),
-                    is_me=team == MINE and cell == local, order=order.get((team, champ), 0) if done else 0)
+                    is_me=team == MINE and cell == local, order=order.get((team, champ), 0) if done else 0, turn=0 if done else turns.get(cell, 0))
 
     timer = session.get("timer") or {}
     total = max(0.0, float(timer.get("totalTimeInPhase") or 0))
@@ -152,6 +159,7 @@ def parse_session(session: dict, now_ms: float | None = None) -> Draft:
 def save_draft(path: Path, draft: Draft) -> None:
     data = asdict(draft)
     data["time_left"] = data["time_total"] = 0.0
+    del data["pickable"]
     for s in (*data["mine"], *data["theirs"]):
         s["active"] = ""
     tmp = path.with_name(path.name + ".tmp")
@@ -309,6 +317,7 @@ class DraftWatcher(QObject):
         self.advisor = advisor  # advisor.Advisor (없으면 추천 없이 밴픽만)
         self.last: Draft | None = None
         self._live = False
+        self._pickable: tuple[tuple, list[int]] = ((), [])
         self._lcu: LcuClient | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -362,9 +371,11 @@ class DraftWatcher(QObject):
             if isinstance(session, dict) and session.get("myTeam") and not session.get("isSpectating"):
                 if not self._live:
                     self._live = True
+                    self._pickable = ((), [])
                     self.catalog.new_session()
                     self._refresh_advisor()  # 지난번 밴픽 뒤에 끝난 경기까지
                 d = self.last = parse_session(session)
+                d.pickable = self._read_pickable(d)
                 self.updated.emit(d)
                 pool = self.advisor.pool(d.me.position) if self.advisor and d.me else []
                 if self.catalog.ensure(self._lcu, d.champions(), set(d.picks()), pool):
@@ -375,6 +386,15 @@ class DraftWatcher(QObject):
         if not started:
             self.last = None
         return 2.0
+
+    def _read_pickable(self, d: Draft) -> list[int]:
+        """내가 가진(고를 수 있는) 챔피언. 밴/픽이 진행될 때만 다시 읽는다."""
+        key = (len(d.steps), d.phase, d.acting_type)
+        if self._pickable[0] != key:
+            ids = self._lcu.get("/lol-champ-select/v1/pickable-champion-ids")
+            ids = [i for i in ids if isinstance(i, int) and i > 0] if isinstance(ids, list) else []
+            self._pickable = (key, ids)
+        return self._pickable[1]
 
     def _finish(self, started: bool) -> None:
         if self._live:

@@ -178,3 +178,70 @@ def test_recording_folder_gets_the_draft(tmp_path):
         raise RuntimeError
     w.draft_provider = broken
     w._save_draft(tmp_path, 77)  # 녹화를 막지 않는다
+
+
+def _with_future_picks(order, me=2, position=None):
+    """order: 앞으로 뽑을 cell 순서 (아직 아무도 안 뽑음)."""
+    s = make_session(me=me)
+    s["actions"] += [[{"id": 50 + i, "actorCellId": c, "type": "pick", "championId": 0, "completed": False,
+                       "isInProgress": i == 0}] for i, c in enumerate(order)]
+    if position:
+        s["myTeam"][me]["assignedPosition"] = position
+    return parse_session(s, 1_000_000)
+
+
+def test_pick_order_swap_is_noticed(qapp, tmp_path):
+    before = _with_future_picks([0, 5, 6, 1, 2, 7, 8, 3, 4, 9])
+    after = _with_future_picks([0, 5, 6, 1, 4, 7, 8, 3, 2, 9])  # 5번째와 9번째가 순서를 바꿈
+    assert (before.me.turn, after.me.turn) == (5, 9)
+    v = DraftView(ChampionCatalog(tmp_path))
+    v.resize(900, 520)
+    v.set_draft(before, True)
+    assert v.notice() == ""
+    v.set_draft(after, True)
+    assert v.notice() == "픽 순서 변경 5 → 9번째" and not v.grab().isNull()
+    v.set_draft(after, True)
+    assert v.notice()  # 다음 갱신에서도 잠시 남아 있다
+
+
+def test_swap_that_moves_me_to_another_cell_is_noticed(qapp, tmp_path):
+    """클라이언트가 순서 대신 내 자리(cell)를 바꿔 알려 주는 경우."""
+    order = [0, 5, 6, 1, 2, 7, 8, 3, 4, 9]
+    v = DraftView(ChampionCatalog(tmp_path))
+    v.set_draft(_with_future_picks(order, me=2), True)
+    moved = _with_future_picks(order, me=4, position="middle")
+    assert moved.me.turn == 9 and moved.me.cell == 4
+    v.set_draft(moved, True)
+    assert v.notice() == "픽 순서 변경 5 → 9번째"
+
+
+def test_position_and_champion_swaps_are_noticed(qapp, tmp_path):
+    order = [0, 5, 6, 1, 2]
+    v = DraftView(ChampionCatalog(tmp_path))
+    v.set_draft(_with_future_picks(order), True)
+    v.set_draft(_with_future_picks(order, position="top"), True)
+    assert v.notice() == "포지션 변경 미드 → 탑"
+    done = parse_session(make_session(picks=[(2, 11), (1, 12)]), 1_000_000)
+    traded = make_session(picks=[(2, 11), (1, 12)])
+    traded["myTeam"][2]["championId"], traded["myTeam"][1]["championId"] = 12, 11
+    v.set_draft(None)
+    v.set_draft(done, True)
+    assert v.notice() == ""
+    v.set_draft(parse_session(traded, 1_000_000), True)
+    assert v.notice() == "챔피언 교환 → #12"
+
+
+def test_pickable_champions_are_read_only_when_draft_moves(qapp, tmp_path, monkeypatch):
+    w, lcu, _ = _watcher(tmp_path, monkeypatch)
+    real = lcu.get
+    monkeypatch.setattr(lcu, "get", lambda p: (lcu.calls.append(p), [11, 12, -1])[1]
+                        if "pickable" in p else real(p))
+    w._tick()
+    w._tick()
+    assert w.last.pickable == [11, 12]
+    assert sum("pickable" in c for c in lcu.calls) == 1
+    lcu.session = make_session(picks=[(0, 11), (5, 21)])
+    w._tick()
+    assert sum("pickable" in c for c in lcu.calls) == 2
+    save_draft(tmp_path / "d.json", w.last)
+    assert "pickable" not in (tmp_path / "d.json").read_text(encoding="utf-8")

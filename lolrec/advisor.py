@@ -1,32 +1,26 @@
-"""내 경기 기록으로 하는 간단한 밴픽 분석: 챔피언 후보와 예상 승률, 조합 요약.
+"""밴픽 추천: 내가 자주 하는 챔피언 / 승률 모델의 픽, 그리고 조합 요약.
 
-저장된 경기(Match-v5 원본)만 쓴다. 표본이 작으므로 모든 승률은 기준값 쪽으로 당겨서(shrink) 쓰고,
-후보는 여러 개를 근거와 함께 보여준다 (무엇을 고를지는 사용자가 정한다).
+  * 내 선호: 저장된 내 경기(Match-v5 원본)에서 그 포지션으로 많이 한 순. 전적은 센 그대로 보여준다
+  * 모델 픽: 승률 모델(draft_model)이 지금 조합에서 높게 보는 순. 모델 파일이 없으면 나오지 않는다
 
-예상 승률 = 그 챔피언으로 한 내 승률
-          + 상대/우리 팀에 있는 챔피언과의 상성 (저장된 경기의 10명 모두에서 센다)
-          + 양 팀에 이미 뽑힌 챔피언들의 승률 차이
+한 판의 승패를 맞힐 만큼 정확하지 않으므로 여러 후보를 근거와 함께 보여준다 (무엇을 고를지는 사용자가 정한다).
 """
 
 from __future__ import annotations
 
 import logging
-import math
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .analysis import find_me
 from .draft import Draft
+from .draft_model import DraftModel
 from .storage import Storage
 
 log = logging.getLogger(__name__)
 
 POSITION_FROM_LCU = {"top": "TOP", "jungle": "JUNGLE", "middle": "MIDDLE", "bottom": "BOTTOM", "utility": "UTILITY"}
-# 표본이 이만큼(판) 쌓여야 기준값과 반반으로 섞인다. 실제 차이의 크기에서 정한 값 (k = 0.25 / 표준편차^2):
-# 내 챔피언별 실력 차이 약 8%p, 상성·궁합 약 3%p, 챔피언 자체의 강함 약 2%p.
-# 이보다 작게 잡으면 백여 판의 우연을 실력처럼 보여준다 (내 기록으로 검증했을 때 반반 찍기보다 나빴다).
-K_BASE, K_CHAMPION, K_PAIR, K_STRENGTH = 40, 40, 250, 600
-MIN_P, MAX_P = 0.35, 0.65  # 이 정도 데이터로 이보다 강하게 말하지 않는다
 MIN_REASON_GAMES = 3
 
 
@@ -54,28 +48,22 @@ class Tally:
     def rate(self) -> float:
         return self.wins / self.games if self.games else 0.0
 
-    def shrunk(self, k: float, prior: float) -> float:
-        return (self.wins + k * prior) / (self.games + k)
-
 
 @dataclass
 class Suggestion:
     champion: int
-    win_rate: float             # 예상 승률 (0~1)
-    record: Tally               # 이 챔피언으로 한 내 전적
-    versus: tuple[int, Tally] | None = None   # 눈에 띄는 상대 상성 (챔피언, 전적)
-    partner: tuple[int, Tally] | None = None  # 눈에 띄는 우리 팀 궁합
+    record: Tally                   # 이 챔피언으로 한 내 전적
+    model: float | None = None      # 모델이 예상한 우리 팀 승률 (모델이 없으면 None)
+    versus: tuple[int, Tally] | None = None   # 상대 챔피언과의 전적 (저장된 경기의 10명 모두)
+    partner: tuple[int, Tally] | None = None  # 우리 팀 챔피언과의 전적
 
 
 @dataclass
 class Advice:
-    games: int                                  # 분석에 쓴 경기 수
-    options: list[Suggestion] = field(default_factory=list)
-    current: Suggestion | None = None           # 내가 고르는 중이거나 확정한 챔피언
-
-
-def _logit(p: float) -> float:
-    return math.log(p / (1 - p))
+    games: int                                      # 저장된 내 경기 수
+    favorites: list[Suggestion] = field(default_factory=list)
+    model_picks: list[Suggestion] = field(default_factory=list)
+    current: Suggestion | None = None               # 내가 고르는 중이거나 확정한 챔피언
 
 
 def to_record(match: dict, puuid: str = "", riot_id: str = "") -> Record | None:
@@ -94,57 +82,48 @@ def to_record(match: dict, puuid: str = "", riot_id: str = "") -> Record | None:
 
 class _Stats:
     def __init__(self, records: list[Record]):
-        self.overall = Tally()
-        self.position: dict[str, Tally] = defaultdict(Tally)
+        self.games = len(records)
         self.mine: dict[int, Tally] = defaultdict(Tally)
         self.mine_at: dict[tuple[str, int], Tally] = defaultdict(Tally)
-        self.champ: dict[int, Tally] = defaultdict(Tally)
         self.versus: dict[tuple[int, int], Tally] = defaultdict(Tally)
         self.together: dict[tuple[int, int], Tally] = defaultdict(Tally)
         for r in records:
-            for t in (self.overall, self.position[r.position], self.mine[r.me], self.mine_at[r.position, r.me]):
-                t.add(r.win)
+            self.mine[r.me].add(r.win)
+            self.mine_at[r.position, r.me].add(r.win)
             for team, other, win in ((r.mine, r.theirs, r.win), (r.theirs, r.mine, not r.win)):
                 for c in team:
-                    self.champ[c].add(win)
                     for e in other:
                         self.versus[c, e].add(win)
                     for a in team:
                         if a != c:
                             self.together[c, a].add(win)
 
-    def suggest(self, champ: int, position: str, allies: list[int], enemies: list[int]) -> Suggestion:
-        base = self.position.get(position, Tally()).shrunk(K_BASE, 0.5)
-        x = _logit(self.mine.get(champ, Tally()).shrunk(K_CHAMPION, base))
-        own = self.champ.get(champ, Tally()).shrunk(K_STRENGTH, 0.5)
-        notable = {}
-        for name, table, others in (("versus", self.versus, enemies), ("partner", self.together, allies)):
-            found = []
-            for o in others:
-                t = table.get((champ, o), Tally())
-                delta = _logit(t.shrunk(K_PAIR, own)) - _logit(own)
-                x += delta
-                if t.games >= MIN_REASON_GAMES:
-                    found.append((abs(delta), o, t))
-            if found:
-                _, o, t = max(found, key=lambda f: f[0])
-                notable[name] = (o, t)
-        for sign, others in ((1, allies), (-1, enemies)):
-            for o in others:
-                x += sign * _logit(self.champ.get(o, Tally()).shrunk(K_STRENGTH, 0.5))
-        p = 1 / (1 + math.exp(-x))
-        return Suggestion(champ, min(max(p, MIN_P), MAX_P), self.mine.get(champ, Tally()), **notable)
+    def favorites(self, position: str) -> list[int]:
+        """그 포지션에서 많이 한 순 (같으면 많이 이긴 순)."""
+        mine = [(t.games, t.wins, c) for (p, c), t in self.mine_at.items() if p == position]
+        return [c for _, _, c in sorted(mine, reverse=True)]
+
+    @staticmethod
+    def notable(table: dict, champ: int, others: list[int]) -> tuple[int, Tally] | None:
+        """반반에서 가장 멀리 벗어난 전적 (몇 판 이상일 때만)."""
+        found = [(abs(t.wins - t.games / 2), o, t) for o in others
+                 if (t := table.get((champ, o))) and t.games >= MIN_REASON_GAMES]
+        return max(found, key=lambda f: f[0])[1:] if found else None
 
 
 class Advisor:
-    def __init__(self, storage: Storage):
+    def __init__(self, storage: Storage, model_path: Path | None = None):
         self.storage = storage
+        self.model_path = model_path
+        self.model: DraftModel | None = None
+        self._model_time: float | None = None
         self.records: list[Record] = []
         self._cache: dict[str, Record | None] = {}
         self._stats_cache: tuple[list, int, _Stats] | None = None
 
     def refresh(self) -> bool:
-        """새로 저장된 경기를 읽는다 (파일을 읽으므로 백그라운드 스레드에서). 바뀌었으면 True."""
+        """새로 저장된 경기와 모델 파일을 읽는다 (백그라운드 스레드에서). 바뀌었으면 True."""
+        changed = self._refresh_model()
         for g in self.storage.list_games():
             if not g.match_id or g.api_status != "done" or g.match_id in self._cache:
                 continue
@@ -157,10 +136,23 @@ class Advisor:
                 log.warning("경기 기록을 분석하지 못함: %s", g.match_id, exc_info=True)
                 self._cache[g.match_id] = None
         records = [r for r in self._cache.values() if r]
-        changed = len(records) != len(self.records)
-        if changed:
+        if len(records) != len(self.records):
             self.records = records
+            changed = True
         return changed
+
+    def _refresh_model(self) -> bool:
+        try:
+            changed_at = self.model_path.stat().st_mtime if self.model_path else None
+        except OSError:
+            changed_at = None
+        if changed_at == self._model_time:
+            return False
+        self._model_time = changed_at
+        self.model = DraftModel.load(self.model_path) if changed_at is not None else None
+        if self.model:
+            log.info("승률 모델: %s %d판", self.model.tier, self.model.games)
+        return True
 
     def _stats(self, exclude_game: int) -> _Stats:
         records = self.records
@@ -171,31 +163,50 @@ class Advisor:
         return c[2]
 
     def pool(self, position: str) -> list[int]:
-        """그 포지션에서 해 본 챔피언 (많이 한 순)."""
-        st = self._stats(0)
+        """그 포지션에서 추천으로 나올 만한 챔피언 (그림을 미리 받아 두는 용도)."""
         pos = POSITION_FROM_LCU.get(position, "")
-        mine = [(t.games, c) for (p, c), t in st.mine_at.items() if p == pos]
-        return [c for n, c in sorted(mine, reverse=True)]
+        model = self.model.candidates(pos)[:20] if self.model else []
+        return list(dict.fromkeys([*self._stats(0).favorites(pos)[:15], *model]))
 
     def advise(self, draft: Draft, count: int = 3) -> Advice | None:
-        """지금 밴픽에서 내 후보와 예상 승률. 기록이나 포지션이 없으면 None."""
+        """지금 밴픽에서 내 후보. 포지션이 없거나(칼바람 등) 쓸 자료가 없으면 None."""
         me = draft.me
-        if me is None or me.position not in POSITION_FROM_LCU or not self.records:
+        if me is None or me.position not in POSITION_FROM_LCU or not (self.records or self.model):
             return None
+        model = self.model
         st = self._stats(draft.game_id)  # 다시 볼 때 그 경기 자신의 결과는 쓰지 않는다
         pos = POSITION_FROM_LCU[me.position]
-        allies = [s.champion for s in draft.mine if s.champion > 0 and s.locked and not s.is_me]
+        mates = [s for s in draft.mine if s.champion > 0 and s.locked and not s.is_me]
+        allies = [s.champion for s in mates]
         enemies = [s.champion for s in draft.theirs if s.champion > 0]
-        advice = Advice(st.overall.games)
+        team = their_team = {}
+        if model:
+            placed = {POSITION_FROM_LCU[s.position]: s.champion for s in mates
+                      if POSITION_FROM_LCU.get(s.position, pos) != pos}
+            rest = [c for c in allies if c not in placed.values()]
+            team = model.assign(rest, {**placed, pos: 0})
+            their_team = model.assign(enemies)
+
+        def suggestion(c: int) -> Suggestion:
+            return Suggestion(c, st.mine.get(c, Tally()),
+                              model.win_rate({**team, pos: c}, their_team) if model else None)
+
+        advice = Advice(st.games)
         if me.champion > 0:
-            advice.current = st.suggest(me.champion, pos, allies, enemies)
+            cur = advice.current = suggestion(me.champion)
+            cur.versus = st.notable(st.versus, me.champion, enemies)
+            cur.partner = st.notable(st.together, me.champion, allies)
         if not me.locked:
             taken = {*allies, *enemies, *draft.my_bans, *draft.their_bans}
-            played = {c: t.games for (p, c), t in st.mine_at.items() if p == pos and c not in taken}
-            usual = [c for c, n in played.items() if n >= 2]
-            pool = usual if len(usual) >= count else list(played)
-            options = [st.suggest(c, pos, allies, enemies) for c in pool]
-            advice.options = sorted(options, key=lambda s: (-s.win_rate, -s.record.games))[:count]
+            pickable = set(draft.pickable)  # 비어 있으면 모름
+
+            def free(champs: list[int]) -> list[int]:
+                return [c for c in champs if c not in taken and (not pickable or c in pickable)]
+
+            advice.favorites = [suggestion(c) for c in free(st.favorites(pos))[:count]]
+            if model:
+                picks = [suggestion(c) for c in free(model.candidates(pos))]
+                advice.model_picks = sorted(picks, key=lambda s: -s.model)[:count]
         return advice
 
 

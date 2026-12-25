@@ -106,7 +106,7 @@ class MainWindow(QMainWindow):
         self.replay = InlineReplay(settings)
         self._pending_replay: tuple[str, float, float] | None = None  # 창이 안 보일 때 온 리플레이
         self.catalog = ChampionCatalog(app_data_dir() / "champions")
-        self.advisor = Advisor(storage)  # 내 경기 기록으로 하는 챔피언 후보/예상 승률
+        self.advisor = Advisor(storage, app_data_dir() / "draft_model.json")
         self.drafts = DraftWatcher(self.catalog, self.advisor)
         self.watcher.draft_provider = self.drafts.draft_for
         self._tab_before_draft: int | None = None  # 밴픽이 시작되기 전에 보던 탭

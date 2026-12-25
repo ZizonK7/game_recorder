@@ -1,20 +1,33 @@
-"""밴픽 후보/예상 승률 테스트."""
+"""밴픽 후보(내 선호 / 승률 모델) 테스트."""
 
+import json
 import struct
 
 import pytest
 
-from lolrec.advisor import MAX_P, MIN_P, Advisor, Record, team_shape, to_record
+from lolrec.advisor import Advisor, Record, team_shape, to_record
 from lolrec.draft import MINE, ChampionCatalog, Draft, Slot
+from lolrec.draft_model import ROLES, DraftModel
 from lolrec.storage import Storage
 from lolrec.ui.draft_view import DraftView
 
 from .fakes import ME, make_match
 
 
-def _advisor(records) -> Advisor:
+def model_data(**over) -> dict:
+    """작은 모델: 포지션마다 챔피언 2명 (id = 포지션 번호 * 10 + 1, 2). [판수, 효과, 마법 비율, 피해 비중, CC, 탱커]"""
+    champs = {r: {str(i * 10 + 1): [1000, 0.1, 0.0, 0.2, 1.0, 1], str(i * 10 + 2): [1000, -0.1, 1.0, 0.2, 1.0, 1]}
+              for i, r in enumerate(ROLES, 1)}
+    champs["BOTTOM"]["43"] = [50, 0.9, 0.0, 0.2, 1.0, 1]  # 판수가 적은 챔피언
+    return {"games": 5000, "tier": "플래티넘", "patches": "16.1~16.24", "low_cc": 2.0, "ad_heavy": 0.3,
+            "ap_heavy": 0.65, "defects": {"no_tank": 0.0, "low_cc": 0.0, "ad_heavy": -0.5, "ap_heavy": -0.5},
+            "champions": champs, **over}
+
+
+def _advisor(records, model=False) -> Advisor:
     a = Advisor(None)
     a.records = records
+    a.model = DraftModel(model_data()) if model else None
     return a
 
 
@@ -22,35 +35,80 @@ def _games(champ, wins, losses, position="BOTTOM", enemy=90, ally=80, start=1):
     return [Record(start + i, champ, position, i < wins, (champ, ally), (enemy, 91)) for i in range(wins + losses)]
 
 
-def _draft(me=0, locked=False, enemies=(), allies=(), bans=(), position="bottom", game_id=0) -> Draft:
-    return Draft(game_id=game_id, my_bans=list(bans),
+def _draft(me=0, locked=False, enemies=(), allies=(), bans=(), position="bottom", game_id=0, pickable=()) -> Draft:
+    return Draft(game_id=game_id, my_bans=list(bans), pickable=list(pickable),
                  mine=[Slot(3, position, me, locked, "" if locked else "pick", True),
                        *[Slot(i, "", c, True) for i, c in enumerate(allies)]],
                  theirs=[Slot(5 + i, "", c, True) for i, c in enumerate(enemies)])
 
 
-def test_better_record_ranks_higher_but_stays_modest():
-    a = _advisor(_games(1, 9, 1) + _games(2, 5, 5, start=100) + _games(3, 1, 9, start=200))
-    options = a.advise(_draft()).options
-    assert [o.champion for o in options] == [1, 2, 3]
-    assert 0.5 < options[0].win_rate < 0.62  # 10판 90% 라고 90% 로 예상하지 않는다
-    assert (options[0].record.wins, options[0].record.games) == (9, 10)
-    extreme = _advisor(_games(1, 500, 0)).advise(_draft(enemies=[90])).options[0]
-    assert MIN_P <= extreme.win_rate <= MAX_P
+def test_favorites_are_most_played_with_plain_record():
+    a = _advisor(_games(1, 3, 1) + _games(2, 5, 5, start=100) + _games(3, 0, 2, start=200) + _games(4, 9, 9, "TOP"))
+    advice = a.advise(_draft())
+    assert [(s.champion, s.record.wins, s.record.games) for s in advice.favorites] == [(2, 5, 10), (1, 3, 4), (3, 0, 2)]
+    assert advice.model_picks == [] and advice.favorites[0].model is None  # 모델 파일이 없으면 내 기록만
 
 
-def test_taken_and_banned_champions_are_not_suggested():
-    a = _advisor(_games(1, 5, 5) + _games(2, 5, 5, start=100) + _games(3, 5, 5, start=200) + _games(4, 5, 5, "TOP"))
-    got = a.advise(_draft(enemies=[1], bans=[2, -1])).options
-    assert [o.champion for o in got] == [3]  # 4 는 다른 포지션
+def test_taken_banned_and_unowned_champions_are_not_suggested():
+    a = _advisor(_games(41, 5, 5) + _games(42, 5, 5, start=100) + _games(3, 5, 5, start=200), model=True)
+    advice = a.advise(_draft(enemies=[41], bans=[3, -1]))
+    assert [s.champion for s in advice.favorites] == [42] and [s.champion for s in advice.model_picks] == [42]
+    advice = a.advise(_draft(pickable=[3, 41]))
+    assert {s.champion for s in advice.favorites} == {3, 41} and [s.champion for s in advice.model_picks] == [41]
 
 
-def test_matchup_moves_estimate_and_is_reported():
-    a = _advisor(_games(1, 0, 8, enemy=70) + _games(1, 8, 0, enemy=71, start=100))
-    bad = a.advise(_draft(1, enemies=[70])).current
-    good = a.advise(_draft(1, enemies=[71])).current
-    assert bad.win_rate < good.win_rate
-    champ, record = bad.versus
+def test_model_lane_ranks_by_prediction_and_reacts_to_team():
+    a = _advisor([], model=True)
+    picks = a.advise(_draft()).model_picks
+    assert [s.champion for s in picks] == [41, 42]  # 효과가 큰 순, 판수가 적은 43 은 없음
+    # 나머지 넷이 전부 물리 피해면 마법 피해 챔피언이 쏠림을 풀지는 못해도(20%) 상대적으로 달라진다
+    m = DraftModel(model_data(ad_heavy=0.1))
+    ad = {"TOP": 11, "JUNGLE": 21, "MIDDLE": 31, "UTILITY": 51}
+    assert m.win_rate({**ad, "BOTTOM": 42}, {}) > m.win_rate({**ad, "BOTTOM": 41}, {})
+    a.model = m
+    allies = _draft(allies=[11, 21, 31, 51])
+    for s, pos in zip(allies.mine[1:], ("top", "jungle", "middle", "utility")):
+        s.position = pos
+    assert a.advise(allies).model_picks[0].champion == 42
+
+
+def test_model_math_is_symmetric_and_repeatable():
+    m = DraftModel(model_data())
+    a = dict(zip(ROLES, (11, 22, 31, 42, 51)))
+    b = dict(zip(ROLES, (12, 21, 32, 41, 52)))
+    assert m.win_rate(a, a) == 0.5
+    assert abs(m.win_rate(a, b) + m.win_rate(b, a) - 1) < 1e-12
+    assert m.win_rate(a, b) == pytest.approx(1 / (1 + 2.718281828 ** -0.2))  # 효과 합 0.1 대 -0.1, 쏠림 없음
+    assert m.win_rate({"TOP": 11}, {}) == DraftModel(model_data()).win_rate({"TOP": 11}, {})
+    assert 0.4 < m.win_rate({"TOP": 999}, {}) < 0.6  # 모르는 챔피언
+
+
+def test_enemy_positions_are_guessed_from_usage():
+    m = DraftModel(model_data())
+    assert m.assign([51, 11, 31]) == {"UTILITY": 51, "TOP": 11, "MIDDLE": 31}
+    assert m.assign([11], {"TOP": 12})["TOP"] == 12
+    assert m.assign([]) == {}
+
+
+def test_broken_or_missing_model_file_is_ignored(tmp_path):
+    st = Storage(tmp_path / "db.sqlite", tmp_path / "data")
+    path = tmp_path / "draft_model.json"
+    a = Advisor(st, path)
+    assert not a.refresh() and a.model is None
+    path.write_text("{잘린", encoding="utf-8")
+    a.refresh()
+    assert a.model is None
+    path.write_text(json.dumps(model_data()), encoding="utf-8")
+    import os
+    os.utime(path, (1, 1))
+    assert a.refresh() and a.model.games == 5000  # 앱을 켜 둔 채 파일을 바꿔도 다음 밴픽부터 쓴다
+    assert not a.refresh()
+
+
+def test_current_champion_shows_notable_matchup():
+    a = _advisor(_games(1, 0, 8, enemy=70) + _games(1, 5, 4, enemy=71, start=100))
+    cur = a.advise(_draft(1, enemies=[71, 70])).current
+    champ, record = cur.versus
     assert champ == 70 and (record.wins, record.games) == (0, 8)
 
 
@@ -58,12 +116,12 @@ def test_past_game_does_not_use_its_own_result():
     a = _advisor(_games(1, 1, 0) + _games(2, 3, 3, start=100))
     assert a.advise(_draft(1, locked=True, game_id=1)).current.record.games == 0
     advice = a.advise(_draft(1, locked=True))
-    assert advice.current.record.games == 1 and advice.options == []  # 확정 뒤에는 후보를 내지 않는다
+    assert advice.current.record.games == 1 and advice.favorites == []  # 확정 뒤에는 후보를 내지 않는다
 
 
-def test_no_advice_without_records_or_position():
+def test_no_advice_without_data_or_position():
     assert _advisor([]).advise(_draft()) is None
-    assert _advisor(_games(1, 3, 3)).advise(_draft(position="")) is None  # 칼바람 등
+    assert _advisor(_games(1, 3, 3), model=True).advise(_draft(position="")) is None  # 칼바람 등
     assert _advisor(_games(1, 3, 3)).advise(Draft()) is None
 
 
@@ -118,12 +176,13 @@ def test_catalog_fetches_candidates_in_small_batches(tmp_path):
     assert ChampionCatalog(tmp_path).traits(8) == {"damage": "magic", "durability": 1, "control": 2}
 
 
+@pytest.mark.parametrize("model", [True, False])
 @pytest.mark.parametrize("live", [True, False])
-def test_view_shows_advice(qapp, tmp_path, live):
+def test_view_shows_advice(qapp, tmp_path, live, model):
     cat = ChampionCatalog(tmp_path)
     cat._traits = {c: {"damage": "physical", "durability": 1, "control": 1} for c in (80, 81, 82)}
     cat._traits[1] = {"damage": "magic", "durability": 1, "control": 1}
-    v = DraftView(cat, _advisor(_games(1, 5, 5) + _games(2, 5, 5, start=100)))
+    v = DraftView(cat, _advisor(_games(1, 5, 5) + _games(2, 5, 5, start=100), model))
     v.resize(1000, 600)
     for d in (_draft(), _draft(9, enemies=[90], allies=[80, 81, 82]), _draft(1, True, [90], [80])):
         v.set_draft(d, live)

@@ -6,3 +6,6 @@ dist/
 *.spec.bak
 vendor/
 .venv/
+
+# 이 PC 에만 두는 도구 (비공개 분석 레포를 읽음)
+tools/local/

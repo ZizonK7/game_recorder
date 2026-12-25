@@ -2,7 +2,7 @@
 
   위    : 밴픽 진행 순서
   가운데: 중계의 선수 카메라 자리 (_paint_stage). 지금 고르는 챔피언 그림 위에 양 팀 조합 요약과
-          내 기록으로 고른 챔피언 후보/예상 승률
+          두 갈래 챔피언 후보 (내가 자주 하는 챔피언 / 승률 모델)
   아래  : 양 팀 밴 5개와 픽 5칸, 가운데에 남은 시간
 """
 
@@ -25,6 +25,7 @@ RED = QColor("#d3231f")
 BG = QColor("#07080c")
 MUTED = QColor("#8d93a3")
 PHYSICAL, MAGIC = QColor("#e0873a"), QColor("#5b8cff")
+NOTICE_SEC = 8.0
 BASE_W, BASE_H = 1340.0, 760.0
 
 
@@ -39,6 +40,7 @@ class DraftView(QWidget):
         self.title = ""
         self.empty_text = "밴픽이 시작되면 여기에 실시간으로 보입니다"
         self._deadline = 0.0
+        self._notice: tuple[str, float] = ("", 0.0)  # 순서/포지션이 바뀌었다는 안내와 사라질 시각
         self._images: dict[tuple[str, int], QPixmap] = {}
         self._scaled: dict[tuple, QPixmap] = {}
         self.setMinimumSize(480, 300)
@@ -48,6 +50,10 @@ class DraftView(QWidget):
 
     # ------------------------------------------------------------------ public
     def set_draft(self, draft: Draft | None, live: bool = False, title: str = "", empty_text: str = "") -> None:
+        if live and draft and self.live and self.draft:
+            self._detect_change(self.draft, draft)
+        else:
+            self._notice = ("", 0.0)
         self.draft, self.live, self.title = draft, live, title
         self._update_advice()
         if empty_text:
@@ -68,6 +74,24 @@ class DraftView(QWidget):
         self._scaled.clear()
         self._update_advice()
         self.update()
+
+    def _detect_change(self, old: Draft, new: Draft) -> None:
+        """픽 순서 교환, 포지션 교환, 챔피언 교환을 알아차리면 잠시 안내한다 (추천은 매번 새로 계산된다)."""
+        a, b = old.me, new.me
+        if a is None or b is None:
+            return
+        text = ""
+        if a.turn and b.turn and a.turn != b.turn:
+            text = f"픽 순서 변경 {a.turn} → {b.turn}번째"
+        elif a.position != b.position and a.position and b.position:
+            text = f"포지션 변경 {POSITIONS.get(a.position, '')} → {POSITIONS.get(b.position, '')}"
+        elif a.locked and b.locked and a.champion != b.champion:
+            text = f"챔피언 교환 → {self.catalog.name(b.champion)}"
+        if text:
+            self._notice = (text, time.monotonic() + NOTICE_SEC)
+
+    def notice(self) -> str:
+        return self._notice[0] if time.monotonic() < self._notice[1] else ""
 
     def _update_advice(self) -> None:
         self.advice = self.advisor.advise(self.draft) if self.advisor and self.draft else None
@@ -196,7 +220,7 @@ class DraftView(QWidget):
         bg.setColorAt(1, QColor("#35131a"))
         p.fillRect(r, bg)
         found = self.focus()
-        options = self.advice.options if self.advice and self.live else []
+        options = bool(self.live and self.advice and (self.advice.favorites or self.advice.model_picks))
         if found is None:
             if options:
                 self._paint_options(p, r, u)
@@ -214,9 +238,10 @@ class DraftView(QWidget):
         p.fillRect(r, shade)
         who = "내 챔피언" if s.is_me else TEAM_NAMES[team]
         state = "선택 중" if self.live and not s.locked else ""
-        caption = " · ".join(x for x in (who, POSITIONS.get(s.position, ""), state) if x)
-        side = 280 * u  # 양쪽 밴 상자를 피한다
         current = self.advice.current if self.advice else None
+        model = f"모델 {current.model:.1%}" if options and s.is_me and current and current.model is not None else ""
+        caption = " · ".join(x for x in (who, POSITIONS.get(s.position, ""), state, model) if x)
+        side = 280 * u  # 양쪽 밴 상자를 피한다
         if options:  # 후보 카드가 아래를 쓰므로 이름은 위로
             box = QRectF(r.left() + side, r.top() + 10 * u, r.width() - 2 * side, 104 * u)
         else:
@@ -230,7 +255,8 @@ class DraftView(QWidget):
             self._paint_options(p, r, u)
         elif current:
             name = "" if s.is_me else f"내 {self.catalog.name(current.champion)} "
-            line = "   ".join([f"{name}예상 승률 {current.win_rate:.0%}", *self._reasons(current)])
+            model = [f"모델 예상 승률 {current.model:.0%}"] if current.model is not None else []
+            line = name + "   ".join([*model, *self._reasons(current)])
             self._text(p, QRectF(box.left() - 20 * u, box.bottom(), box.width() + 40 * u, 24 * u), line, 16 * u)
             self._text(p, QRectF(box.left(), box.bottom() + 22 * u, box.width(), 18 * u), self._basis(), 12 * u, MUTED)
         self._paint_shapes(p, r, u)
@@ -238,12 +264,15 @@ class DraftView(QWidget):
 
     # ---- 추천 / 조합
     def _basis(self) -> str:
-        return f"참고용 · 저장된 내 경기 {self.advice.games}판 기준 (상성 전적은 그 경기의 10명 모두 집계)"
+        m = self.advisor.model
+        if m is None:
+            return f"저장된 내 경기 {self.advice.games}판 기준"
+        return (f"모델: {m.tier} {m.games:,}판({m.patches}) · 한 판을 맞히는 힘은 약하니 후보 비교용으로만 보세요")
 
     def _reasons(self, s: Suggestion) -> list[str]:
         t = s.record
         out = [f"내 전적 {t.games}판 {t.rate:.0%}" if t.games else "내 전적 없음"]
-        for pair, text in ((s.versus, "상대 {}"), (s.partner, "아군 {}")):
+        for pair, text in ((s.versus, "상대 {}전"), (s.partner, "아군 {}와")):
             if pair:
                 c, rec = pair
                 out.append(f"{text.format(self.catalog.name(c))} {rec.wins}승 {rec.games - rec.wins}패")
@@ -266,35 +295,54 @@ class DraftView(QWidget):
         return ""
 
     def _paint_options(self, p: QPainter, r: QRectF, u: float) -> None:
-        """챔피언 후보 카드. 고르는 중인 챔피언이 후보에 없으면 맨 앞에 함께 보여준다."""
+        """두 갈래 후보: 왼쪽은 내가 자주 하는 챔피언(내 전적), 오른쪽은 모델 픽(예상 승률)."""
         a = self.advice
-        cards = list(a.options)
-        if a.current and all(c.champion != a.current.champion for c in cards):
-            cards.insert(0, a.current)
-        card_w, card_h, gap = 188 * u, 206 * u, 10 * u
-        x = r.center().x() - (len(cards) * card_w + (len(cards) - 1) * gap) / 2
-        y = r.bottom() - card_h - 30 * u
         pos = POSITIONS.get(self.draft.me.position, "")
-        self._text(p, QRectF(r.left(), y - 32 * u, r.width(), 28 * u), f"내 기록으로 본 {pos} 후보", 18 * u, GOLD)
-        for s in cards:
-            box = QRectF(x, y, card_w, card_h)
-            chosen = a.current is not None and s.champion == a.current.champion
-            p.setPen(QPen(GOLD if chosen else QColor(255, 255, 255, 45), 2 * u if chosen else 1))
+        columns = [(f"내가 자주 하는 {pos}", a.favorites, False), (f"모델 추천 {pos}", a.model_picks, True)]
+        columns = [c for c in columns if c[1]]
+        w, gap, row_h, head = 384 * u, 14 * u, 62 * u, 36 * u
+        x = r.center().x() - (len(columns) * w + (len(columns) - 1) * gap) / 2
+        h = head + 3 * row_h + 8 * u
+        y = r.bottom() - h - 30 * u
+        for title, cards, by_model in columns:
+            p.setPen(QPen(QColor(255, 255, 255, 45), 1))
             p.setBrush(QColor(8, 10, 16, 215))
-            p.drawRoundedRect(box, 8 * u, 8 * u)
-            self._paint_icon(p, QRectF(x + 12 * u, y + 12 * u, 54 * u, 54 * u), s.champion, banned=False, u=u)
-            left = QRectF(x + 74 * u, y + 10 * u, card_w - 84 * u, 24 * u)
-            self._text(p, left, self.catalog.name(s.champion), 17 * u, flags=Qt.AlignLeft | Qt.AlignVCenter)
-            tag = "고르는 중" if chosen else self._fit(s.champion)
-            self._text(p, left.translated(0, 28 * u), tag, 13 * u, GOLD if chosen else QColor("#7fd6a4"),
-                       Qt.AlignLeft | Qt.AlignVCenter)
-            self._text(p, QRectF(x, y + 72 * u, card_w, 44 * u), f"{s.win_rate:.0%}", 36 * u, weight=QFont.Black)
-            self._text(p, QRectF(x, y + 114 * u, card_w, 18 * u), "예상 승률", 12 * u, MUTED)
-            for i, line in enumerate(self._reasons(s)[:3]):
-                self._text(p, QRectF(x + 8 * u, y + (136 + 21 * i) * u, card_w - 16 * u, 20 * u), line, 13 * u,
-                           QColor("#d7dae3"))
-            x += card_w + gap
+            p.drawRoundedRect(QRectF(x, y, w, h), 8 * u, 8 * u)
+            title_r = QRectF(x + 14 * u, y + 4 * u, w - 28 * u, head - 6 * u)
+            self._text(p, title_r, title, 16 * u, GOLD, Qt.AlignLeft | Qt.AlignVCenter)
+            self._text(p, title_r, "모델 예상 승률" if by_model else "내 전적", 12 * u, MUTED,
+                       Qt.AlignRight | Qt.AlignVCenter)
+            for i, s in enumerate(cards):
+                row = QRectF(x + 6 * u, y + head + i * row_h, w - 12 * u, row_h - 4 * u)
+                self._paint_option(p, row, s, by_model, u)
+            x += w + gap
         self._text(p, QRectF(r.left(), r.bottom() - 26 * u, r.width(), 20 * u), self._basis(), 12 * u, MUTED)
+
+    def _paint_option(self, p: QPainter, r: QRectF, s: Suggestion, by_model: bool, u: float) -> None:
+        chosen = self.advice.current is not None and s.champion == self.advice.current.champion
+        if chosen:
+            p.setPen(QPen(GOLD, 2 * u))
+            p.setBrush(QColor(232, 194, 106, 30))
+            p.drawRoundedRect(r, 6 * u, 6 * u)
+        size = 46 * u
+        self._paint_icon(p, QRectF(r.left() + 8 * u, r.center().y() - size / 2, size, size), s.champion, False, u)
+        left = r.left() + 66 * u
+        big_w = 118 * u
+        text_w = r.right() - big_w - 8 * u - left
+        self._text(p, QRectF(left, r.top() + 6 * u, text_w, 26 * u), self.catalog.name(s.champion), 18 * u,
+                   flags=Qt.AlignLeft | Qt.AlignVCenter)
+        t = s.record
+        if by_model:
+            big = f"{s.model:.1%}"
+            notes = [f"내 전적 {t.wins}승 {t.games - t.wins}패" if t.games else "해 본 적 없음"]
+        else:
+            big = f"{t.wins}승 {t.games - t.wins}패"
+            notes = [f"모델 {s.model:.1%}"] if s.model is not None else [f"승률 {t.rate:.0%}"]
+        notes += [x for x in ("고르는 중" if chosen else "", self._fit(s.champion)) if x]
+        self._text(p, QRectF(left, r.top() + 31 * u, text_w, 20 * u), " · ".join(notes), 13 * u,
+                   QColor("#aeb4c3"), Qt.AlignLeft | Qt.AlignVCenter)
+        self._text(p, QRectF(r.right() - big_w - 8 * u, r.top(), big_w, r.height()), big, (25 if by_model else 21) * u,
+                   flags=Qt.AlignRight | Qt.AlignVCenter, weight=QFont.Black)
 
     def _paint_shapes(self, p: QPainter, r: QRectF, u: float) -> None:
         """양 팀 조합 요약: 피해 종류 비율, 앞라인, 군중 제어. 확정된 챔피언만 센다."""
@@ -375,6 +423,9 @@ class DraftView(QWidget):
         if s.order:
             self._text(p, QRectF(r.left() + pad, r.top() + 10 * u, r.width() - 2 * pad, 18 * u), f"{s.order}픽",
                        13 * u, QColor(255, 255, 255, 210), Qt.AlignLeft | Qt.AlignVCenter)
+        elif self.live and s.turn:
+            self._text(p, QRectF(r.left() + pad, r.top() + 10 * u, r.width() - 2 * pad, 18 * u), f"{s.turn}번째",
+                       13 * u, GOLD if s.is_me else MUTED, Qt.AlignLeft | Qt.AlignVCenter)
         if s.is_me:
             tag = QRectF(r.right() - 34 * u, r.top() + 10 * u, 26 * u, 20 * u)
             p.fillRect(tag, GOLD)
@@ -407,6 +458,12 @@ class DraftView(QWidget):
             self._text(p, mid, "VS", 46 * u, weight=QFont.Black)
             state = "밴픽 완료"
         self._text(p, QRectF(r.left(), mid.bottom() + 6 * u, r.width(), 26 * u), state, 17 * u, MUTED)
+        if self.live and self.notice():
+            note = QRectF(r.left() + 8 * u, r.bottom() - 42 * u, r.width() - 16 * u, 30 * u)
+            p.setPen(Qt.NoPen)
+            p.setBrush(GOLD)
+            p.drawRoundedRect(note, 5 * u, 5 * u)
+            self._text(p, note, self.notice(), 15 * u, QColor("#1a1408"))
         if self.live and len(d.acting) == 1:
             arrow = "◀" if MINE in d.acting else "▶"
             x = r.left() if MINE in d.acting else r.right() - 34 * u
