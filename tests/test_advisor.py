@@ -83,6 +83,23 @@ def test_model_math_is_symmetric_and_repeatable():
     assert 0.4 < m.win_rate({"TOP": 999}, {}) < 0.6  # 모르는 챔피언
 
 
+def test_two_marksmen_and_off_role_picks_cost_the_team():
+    """행 뒤에 [제 포지션 아님, 원딜 챔피언] 이 붙은 새 계수 파일. 없는 파일(옛 형식)에서는 규칙이 꺼진다."""
+    data = model_data(defects={"two_marksmen": -0.2, "off_role": -0.3})
+    data["champions"]["BOTTOM"]["41"] += [0, 1]
+    data["champions"]["TOP"]["12"] += [0, 1]
+    data["champions"]["TOP"]["13"] = [40, -0.1, 1.0, 0.2, 1.0, 1, 1, 0]
+    m = DraftModel(data)
+    team = {"JUNGLE": 21, "MIDDLE": 31, "UTILITY": 51}
+    base = m.team_score({**team, "TOP": 12, "BOTTOM": 42})
+    assert m.team_score({**team, "TOP": 12, "BOTTOM": 41}) == pytest.approx(base + 0.2 - 0.2)  # 효과 차이 0.2, 원딜 둘 -0.2
+    assert m.team_score({**team, "TOP": 13, "BOTTOM": 42}) == pytest.approx(base - 0.3)
+    unseen = m.team_score({**team, "TOP": 41, "BOTTOM": 42})  # 탑에서 한 번도 안 나온 원딜 챔피언
+    assert unseen == pytest.approx(base + 0.1 - 0.3)
+    old = DraftModel(model_data())
+    assert old.defects["two_marksmen"] == old.defects["off_role"] == 0
+
+
 def test_enemy_positions_are_guessed_from_usage():
     m = DraftModel(model_data())
     assert m.assign([51, 11, 31]) == {"UTILITY": 51, "TOP": 11, "MIDDLE": 31}

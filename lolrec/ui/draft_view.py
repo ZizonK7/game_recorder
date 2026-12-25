@@ -27,7 +27,7 @@ from .canvas import BG, GOLD, LEFT, MAGIC, MUTED, PHYSICAL, RIGHT, SOFT, TEAM_CO
 
 POSITIONS = {"top": "TOP", "jungle": "JUNGLE", "middle": "MID", "bottom": "BOT", "utility": "SUPPORT"}
 TEAM_NAMES = {MINE: "OUR TEAM", THEIRS: "ENEMY"}
-TIERS = {"플래티넘": "Platinum"}
+TIERS = {"플래티넘": "Platinum", "플래티넘+에메랄드": "Plat + Emerald"}
 NOTICE_SEC = 8.0
 BASE_W, BASE_H = 1340.0, 760.0
 
