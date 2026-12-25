@@ -205,6 +205,47 @@ def test_pick_order_swap_is_noticed(qapp, tmp_path):
     assert v.notice()  # 다음 갱신에서도 잠시 남아 있다
 
 
+def test_ban_that_timed_out_is_no_ban_once_picks_start():
+    """안 한 밴이 완료로 오지 않아도, 픽이 시작되면 노밴이고 다른 밴은 공개된다."""
+    s = make_session()
+    late = s["actions"][0][6]
+    late["completed"] = False
+    assert parse_session(s, 0).their_bans == [0] * 5  # 아직 밴 중: 상대 밴은 숨긴다
+    s["actions"].append([{"id": 50, "actorCellId": 0, "type": "pick", "championId": 0, "completed": False,
+                          "isInProgress": True}])
+    d = parse_session(s, 0)
+    assert d.their_bans == [105, NO_BAN, 107, 108, 109]
+
+
+def test_no_ban_looks_different_from_a_ban_not_made_yet(qapp, tmp_path):
+    for size in ((1340, 760), (1000, 600), (480, 300)):
+        shots = []
+        for value in (0, NO_BAN):
+            v = DraftView(ChampionCatalog(tmp_path))
+            v.resize(*size)
+            d = parse_session(make_session(), 0)
+            d.my_bans[1] = value
+            v.set_draft(d, False)
+            shots.append(v.grab().toImage())
+        assert shots[0] != shots[1]
+
+
+def test_headline_tells_what_i_do_now(qapp, tmp_path):
+    v = DraftView(ChampionCatalog(tmp_path))
+    order = [0, 5, 6, 1, 2]
+    v.set_draft(_with_future_picks(order), True)
+    assert v.headline() == "MY PICK #5" and not v.my_turn()
+    v.draft.me.active = "ban"
+    assert v.headline() == "YOUR BAN" and v.my_turn()
+    v.draft.me.active = "pick"
+    assert v.headline() == "YOUR PICK" and v.my_turn()
+    v.draft.me.active, v.draft.me.locked = "", True
+    assert v.headline() == "LOCKED IN"
+    v.draft.me.active = "pick"
+    v.set_live(False)
+    assert v.headline() == "DRAFT COMPLETE" and not v.my_turn()
+
+
 def test_swap_that_moves_me_to_another_cell_is_noticed(qapp, tmp_path):
     """클라이언트가 순서 대신 내 자리(cell)를 바꿔 알려 주는 경우."""
     order = [0, 5, 6, 1, 2, 7, 8, 3, 4, 9]

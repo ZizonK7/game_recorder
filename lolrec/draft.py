@@ -92,10 +92,15 @@ def parse_session(session: dict, now_ms: float | None = None) -> Draft:
     turns: dict[int, int] = {}
     pick_no = 0
     has_pick_actions = False
-    for group in session.get("actions") or []:
-        group = [a for a in group or [] if isinstance(a, dict) and a.get("type") in ("ban", "pick")]
+    groups = [[a for a in g or [] if isinstance(a, dict) and a.get("type") in ("ban", "pick")]
+              for g in session.get("actions") or []]
+    # 밴 뒤의 픽이 시작됐으면 그 밴은 끝난 것이다 (시간이 지나 안 한 밴이 완료로 오지 않아도 노밴으로 본다)
+    last_pick = max((i for i, g in enumerate(groups) for a in g
+                     if a["type"] == "pick" and (a.get("completed") or a.get("isInProgress"))), default=-1)
+    for i, group in enumerate(groups):
+        over = i < last_pick
         # 동시 밴은 모두 끝나야 공개된다. 그 전에는 상대 밴을 보여주지 않는다
-        revealed = all(a.get("completed") for a in group if a["type"] == "ban")
+        revealed = over or all(a.get("completed") for a in group if a["type"] == "ban")
         for a in group:
             cell, kind, champ = a.get("actorCellId"), a["type"], int(a.get("championId") or 0)
             team = MINE if cell in my_cells else THEIRS
@@ -112,8 +117,8 @@ def parse_session(session: dict, now_ms: float | None = None) -> Draft:
                     if champ > 0:
                         steps.append({"team": team, "type": "pick", "champion": champ})
                 continue
-            shown = done and (team == MINE or revealed)
-            value = (champ if champ > 0 else NO_BAN) if shown else 0
+            shown = (done or over) and (team == MINE or revealed)
+            value = (champ if done and champ > 0 else NO_BAN) if shown else 0
             bans[team].append(value)
             if shown:
                 steps.append({"team": team, "type": "ban", "champion": value})

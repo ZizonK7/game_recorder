@@ -185,6 +185,29 @@ def test_view_shows_advice(qapp, tmp_path, live, model):
     assert v.draft.mine and MINE in v.draft.acting
 
 
+def test_splash_and_bar_show_the_same_champion(qapp, tmp_path, monkeypatch):
+    """상대가 고르는 중이어도 내가 띄운 챔피언이 있으면 그림도 띠도 내 챔피언."""
+    v = DraftView(ChampionCatalog(tmp_path), _advisor(_games(1, 5, 5), True))
+    v.resize(1340, 760)
+    drawn = []
+    monkeypatch.setattr(v, "_draw_cover", lambda p, r, kind, champ, top=0.5: drawn.append((kind, champ)) or True)
+    d = _draft(1, enemies=[90])
+    d.me.active, d.theirs[0].active, d.theirs[0].locked = "", "pick", False
+    v.set_draft(d, True)
+    v.grab()
+    assert v.focus()[1].champion == 90 and {c for k, c in drawn if k == "splash"} == {1}
+
+
+@pytest.mark.parametrize("size", [(480, 300), (760, 430), (1000, 600), (1900, 800), (700, 1000)])
+def test_view_fits_any_window(qapp, tmp_path, size):
+    cat = ChampionCatalog(tmp_path)
+    cat._traits = {c: {"damage": "physical", "durability": 1, "control": 1} for c in (80, 81, 82, 90)}
+    v = DraftView(cat, _advisor(_games(1, 5, 5) + _games(2, 5, 5, start=100), True))
+    v.resize(*size)
+    v.set_draft(_draft(1, enemies=[90], allies=[80, 81, 82]), True)
+    assert not v.grab().isNull()
+
+
 def test_ico_contains_every_size(qapp, tmp_path):
     from lolrec.ui.icon import SIZES, make_icon, write_ico
 
