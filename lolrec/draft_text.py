@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .advisor import Advice, Reason, Suggestion, team_shape
-from .builds import ABOVE, Build, Choice, Option
+from .builds import CONTEXT_NOTES, VERDICTS, Build, Choice, Option
 from .draft import MINE, NO_BAN, TEAM_SIZE, THEIRS, ChampionCatalog, Draft, Slot
 from .draft_model import DraftModel
 
@@ -12,10 +12,6 @@ TEAMS = {MINE: "우리 팀", THEIRS: "상대 팀"}
 ACTIONS = {"ban": "밴", "pick": "픽"}
 REASONS = {"base": "챔피언 자체", "shape": "조합 규칙", "lane": "맞상대", "cross": "상대", "ally": "아군"}
 SLOTS = {"rune": "핵심 룬", "start": "시작 아이템", "boots": "신발", "first": "첫 아이템", "second": "둘째 아이템"}
-CONTEXTS = {"vs_frontline": "상대에 근접 챔피언이 많을 때", "vs_ranged": "상대가 원거리 위주일 때",
-            "vs_laner_melee": "맞상대가 근접일 때", "vs_laner_ranged": "맞상대가 원거리일 때",
-            "vs_ad": "상대 피해가 물리 위주일 때", "vs_ap_cc": "상대에 마법 피해나 군중 제어가 많을 때",
-            "vs_tanks": "상대에 탱커가 둘 이상일 때"}
 
 
 def draft_text(d: Draft, catalog: ChampionCatalog, advice: Advice | None = None, model: DraftModel | None = None,
@@ -60,7 +56,7 @@ def draft_text(d: Draft, catalog: ChampionCatalog, advice: Advice | None = None,
     def option(c: Choice, o: Option) -> str:
         if o.tag == "ref":
             return f"{thing(c, o.id)} [정석, {o.share:.0%}가 고름, {o.games:,}판]"
-        verdict = "높은 쪽" if o.tag in ABOVE else "낮은 쪽" if o.tag == "worse" else "비슷"
+        verdict = VERDICTS.get(o.tag, o.tag)
         gain, lo, hi = (f"{round(x, 1) + 0.0:+.1f}" for x in (o.gain, o.lo, o.hi))  # -0.0 은 +0.0 으로
         return f"{thing(c, o.id)} [{verdict} {gain}%p, 80% 구간 {lo}~{hi}, {o.games:,}판]"
 
@@ -114,8 +110,10 @@ def draft_text(d: Draft, catalog: ChampionCatalog, advice: Advice | None = None,
         out += ["", f"## 룬 · 아이템: 정석과 견준 승률 ({build.choice_source})"]
         for c in build.shown_choices():
             head = SLOTS[c.slot] + (f" ({thing(c, c.after)} 다음)" if c.after else "")
-            head += f" · {CONTEXTS.get(c.context, c.context)}" if c.context else ""
-            out.append(f"- {head}: " + " / ".join(option(c, o) for o in c.options))
+            head += f" · {CONTEXT_NOTES.get(c.context, c.context)}" if c.context else ""
+            alone = " / 표본이 충분한 다른 선택지 없음" if len(c.options) == 1 else ""
+            out.append(f"- {head}: " + " / ".join(option(c, o) for o in c.options) + alone)
         out.append("※ 정석은 가장 많이 고르는 것이다. %p는 골드 차이나 상대 조합 같은 조건을 맞춘 뒤 정석과의 승률 차이를 "
-                   "추정한 값이고, 표본이 적을수록 0 쪽으로 당겨 두었다. 구간이 0을 걸치면 차이가 있다고 말하기 어렵다.")
+                   "추정한 값이고, 표본이 적을수록 그 갈래의 평균 차이(0 근처) 쪽으로 당겨 두었다. 구간이 0을 걸치면 차이가 "
+                   "있다고 말하기 어렵고, 관찰 자료라 맞추지 못한 조건이 남아 있을 수 있다.")
     return "\n".join(out) + "\n"

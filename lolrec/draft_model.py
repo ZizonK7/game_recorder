@@ -50,7 +50,7 @@ class DraftModel:
             return (PairModel if data.get("version") == 3 else cls)(data)
         except FileNotFoundError:
             return None
-        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError, IndexError):
+        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError, IndexError, AttributeError, OverflowError):
             log.warning("승률 모델 파일을 읽지 못함: %s", path, exc_info=True)
             return None
 

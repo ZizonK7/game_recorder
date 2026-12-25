@@ -181,7 +181,8 @@ def advice_data(champ=51) -> dict:
                        "3031": {"all": [opt(3094, "ref")]}},
             "pages": {"8008": [8008, 8009, 9103, 8017, 8321, 8313, 5005, 5008, 5011]}}
     ad = [1, 0, 0.0, 0.25, 1.0, [0.2, 0.2, 0.2, 0.2, 0.2]]
-    traits = {"41": [0, 0, 0.0, 0.25, 1.0, [0.0, 0.0, 0.0, 1.0, 0.0]], "11": ad, "21": ad,
+    ranged = [0, 0, 0.5, 0.2, 0.8, [0.2, 0.2, 0.2, 0.2, 0.2]]
+    traits = {"41": [0, 0, 0.0, 0.25, 1.0, [0.0, 0.0, 0.0, 1.0, 0.0]], "11": ad, "21": ad, "42": ranged, "43": ranged,
               "31": [1, 1, 1.0, 0.15, 2.0, [0.5, 0.5, 0.0, 0.0, 0.0]], "32": [1, 1, 1.0, 0.15, 2.0, [0.5, 0.5, 0.0, 0.0, 0.0]]}
     return {"source": "Master+ 16.19-16.23", "games": 60000, "mean": [0.5, 0.2, 0.8], "traits": traits,
             "champions": {str(champ): {"BOTTOM": cell}}}
@@ -197,13 +198,16 @@ def test_build_choices_follow_the_enemy_team(tmp_path):
     assert b.has_data and b.popular_note == NO_CHAMPION and b.choice_source == "Master+ 16.19-16.23, 900 games"
     assert [o.id for o in by["boots"].options] == [3006, 3047] and by["boots"].context == ""
     assert by["rune"].options[0].tag == "ref" and b.rune_pages[8008][1] == 8009
+    assert json.loads(json.dumps(b.as_dict()))["choices"][0]["options"][0]["id"] == 8008  # 선택 기록에 그대로 남는다
     assert {3006, 3047, 6672, 3085, 3094} <= b.item_ids() and 8008 in b.perk_ids() and 8008 not in b.item_ids()
     # 둘째 아이템은 첫 아이템 하나에 딸린 것만: 게임 전에는 목록 맨 위, 게임 중에는 내가 산 것. 룬/시작은 게임 중에 뺀다
     assert [(c.slot, c.after) for c in b.shown_choices()] == [("rune", 0), ("boots", 0), ("first", 0), ("second", 6672)]
-    assert [(c.slot, c.after) for c in b.shown_choices({3031})] == [("boots", 0), ("first", 0), ("second", 3031)]
-    assert [(c.slot, c.after) for c in b.shown_choices({1055})][-1] == ("second", 6672)
+    assert [(c.slot, c.after) for c in b.shown_choices([3031])] == [("boots", 0), ("first", 0), ("second", 3031)]
+    assert [(c.slot, c.after) for c in b.shown_choices([1055])][-1] == ("second", 6672)  # 아직 첫 아이템 전
+    assert b.shown_choices([1055, 3031, 6672])[-1].after == 3031 and b.shown_choices([6672, 3031])[-1].after == 6672  # 먼저 산 것
 
-    assert book.build(_draft(enemies=(41, 11))).choices[1].context == ""  # 상대가 셋은 보여야 조합에 맞춘다
+    assert book.build(_draft(enemies=(41,))).choices[1].context == ""  # 상대가 둘은 보여야 조합에 맞춘다
+    assert book.build(_draft(enemies=(41, 11))).choices[1].context == "vs_ad"
     b = book.build(_draft(enemies=(41, 11, 21)))
     boots = next(c for c in b.choices if c.slot == "boots")
     assert boots.context == "vs_ad" and [(o.id, o.tag, o.gain) for o in boots.options] == [(3047, "lean", 0.9), (3006, "ref", 0.0)]
@@ -211,7 +215,26 @@ def test_build_choices_follow_the_enemy_team(tmp_path):
     assert second.context == "vs_tanks" and second.options[0].id == 3036  # 탱커 수는 보이는 것만으로도
     assert situation(advice_data(), "BOTTOM", [41]) == {"vs_laner_ranged"} and situation(advice_data(), "TOP", [41]) == set()
     assert "vs_ap_cc" in situation(advice_data(), "BOTTOM", [31, 32, 41, 11])  # 군중 제어 합 6.8
+    assert "vs_frontline" in situation(advice_data(), "TOP", [11, 21])  # 둘 다 근접이면 둘만 보여도
+    assert "vs_ranged" not in situation(advice_data(), "TOP", [41, 42]) and "vs_ranged" in situation(advice_data(), "TOP", [41, 42, 43])
+    heavy = advice_data()  # 물리 위주이면서 군중 제어가 많은 상대: 물리용 목록이 없으면 군중 제어용 목록을 쓴다
+    heavy["traits"].update({str(i): [1, 0, 0.0, 0.2, 2.5, [0.2] * 5] for i in (61, 62, 63)})
+    assert {"vs_ad", "vs_ap_cc"} <= situation(heavy, "BOTTOM", [61, 62, 63])
+    boots = heavy["champions"]["51"]["BOTTOM"]["boots"]
+    boots["vs_ap_cc"] = [{"id": 3111, "n": 400, "share": 0.2, "tag": "lean", "gain": 0.7, "lo": -0.3, "hi": 1.7}, boots["all"][0]]
+    book.data["advice"] = heavy
+    assert next(c for c in book.build(_draft(enemies=(61, 62, 63))).choices if c.slot == "boots").context == "vs_ad"
+    del boots["vs_ad"]
+    assert next(c for c in book.build(_draft(enemies=(61, 62, 63))).choices if c.slot == "boots").options[0].id == 3111
+    book.data["advice"] = advice_data()
+
     assert book.build(_draft(position="")).choices and not book.build(_draft(position="top")).choices
+    # 인기 자료가 다른 포지션 것뿐이어도 승률 자료는 내 포지션 것만 쓴다 (없으면 내지 않는다)
+    book.data["champions"] = {"51": {"JUNGLE": {"games": 9, "runes": [{"perks": [], "share": 0.4}], "items": []}}}
+    b = book.build(_draft())
+    assert b.role == "JUNGLE" and b.runes == [] and [c.slot for c in b.choices][:2] == ["rune", "boots"]
+    assert book.build(_draft(position="top")).choices == [] and book.build(_draft(position="jungle")).choices == []
+    book.data["champions"] = {}
 
     opts = [Option(i, 500, 0.3, t) for i, t in ((1, "better"), (2, "lean"), (3, "ref"), (4, "similar"))]
     assert [o.id for o in Choice("first", tuple(opts)).shown()] == [1, 3]  # 맨 위의 것과 정석
@@ -219,6 +242,8 @@ def test_build_choices_follow_the_enemy_team(tmp_path):
 
     book.data["advice"]["champions"]["51"]["BOTTOM"]["first"] = {"all": [{"id": "x"}]}
     assert book.build(_draft()).choices == []  # 잘못된 자료는 통째로 버린다
+    book.data["advice"]["champions"]["51"]["BOTTOM"]["first"] = {"all": [{"id": float("inf"), "n": 1, "share": 1, "tag": "ref"}]}
+    assert book.build(_draft()).choices == []
     book.data["advice"] = "x"
     assert book.build(_draft()).choices == []
 

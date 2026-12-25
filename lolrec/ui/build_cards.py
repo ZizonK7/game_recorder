@@ -10,7 +10,7 @@ from __future__ import annotations
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 
-from ..builds import ABOVE, Build, Choice, ItemPath, Option, Shift
+from ..builds import CONTEXT_NOTES, VERDICTS, Build, Choice, ItemPath, Option, Shift
 from ..draft import MINE
 from ..items import DONE, ITEM, PART, PERK, START
 from ..live_game import LiveGame, Purchase
@@ -24,10 +24,6 @@ CHOICE_COLOR = QColor("#4fae7a")
 TAG_COLORS = {"better": QColor("#7fe0a4"), "lean": QColor("#b9dfa0"), "similar": QColor("#c5ccda"), "worse": QColor("#e58a80")}
 SLOTS = {"rune": "RUNE", "start": "START", "boots": "BOOTS", "first": "1ST", "second": "2ND"}
 SLOT_KINDS = {"rune": PERK}
-CONTEXT_NOTES = {"vs_frontline": "상대에 근접 챔피언이 많을 때", "vs_ranged": "상대가 원거리 위주일 때",
-                 "vs_laner_melee": "맞상대가 근접일 때", "vs_laner_ranged": "맞상대가 원거리일 때",
-                 "vs_ad": "상대 피해가 물리 위주일 때", "vs_ap_cc": "상대에 마법 피해나 군중 제어가 많을 때",
-                 "vs_tanks": "상대에 탱커가 둘 이상일 때"}
 
 
 def short_count(n: int) -> str:
@@ -106,9 +102,10 @@ class BuildCards(Canvas):
         return h
 
     def _paint_choices(self, p: QPainter, x: float, y: float, w: float, b: Build, u: float,
-                       owned: set[int] | None = None) -> float:
-        """정석과 견준 승률. 갈래마다 한 줄: 맨 위의 선택지와 정석(정석이 맨 위면 그 다음 것)."""
-        rows = b.shown_choices(owned)
+                       owned: set[int] | None = None, bought: list[int] | None = None) -> float:
+        """정석과 견준 승률. 갈래마다 한 줄: 맨 위의 선택지와 정석(정석이 맨 위면 그 다음 것).
+        게임 중에는 owned(산 것)와 bought(산 순서)를 준다."""
+        rows = b.shown_choices(bought)
         if not rows:
             return 0.0
         h = (HEAD + CHOICE * len(rows) + FOOT) * u
@@ -123,18 +120,24 @@ class BuildCards(Canvas):
         kind = SLOT_KINDS.get(c.slot, ITEM)
         label = QRectF(r.left(), r.top(), LABEL * u, r.height())
         tone = GOLD if c.context else MUTED  # 상대 조합에 맞춘 목록이면 금색
+        note = CONTEXT_NOTES.get(c.context, c.context)
         if c.after:  # 둘째 아이템: 어느 첫 아이템 뒤인지
             self._icon(p, QRectF(r.left(), r.center().y() - 9 * u, 18 * u, 18 * u), ITEM, c.after, u)
             self._text(p, label.adjusted(22 * u, 0, 0, 0), "→", 13 * u, tone, LEFT)
+            self._tips[-1] = (QRectF(label), " · ".join(x for x in (f"{self.items.name(ITEM, c.after)} 다음에 사는 것", note) if x))
         else:
             self._text(p, label, SLOTS[c.slot], 12 * u, tone, LEFT)
-        if c.context:
-            self._tips.append((QRectF(label), CONTEXT_NOTES.get(c.context, c.context)))
+            if note:
+                self._tips.append((QRectF(label), note))
         shown = c.shown(2)
         cell = (r.width() - LABEL * u) / 2
         for i, o in enumerate(shown):
             self._paint_option_cell(p, QRectF(label.right() + cell * i, r.top(), cell - 4 * u, r.height()), kind, o, b, u,
                                     owned)
+        if len(shown) == 1:  # 정석만 남았다: 정석이 낫다는 뜻이 아니라 견줄 만큼 나온 다른 선택지가 없다는 뜻
+            lone = QRectF(label.right() + cell, r.top(), cell - 4 * u, r.height())
+            self._text(p, lone, "others: too few games", 11 * u, MUTED, LEFT)
+            self._tips.append((lone, "표본이 충분한 다른 선택지가 없어 견주지 못했습니다 (300판 · 선택률 5% 기준)"))
 
     def _paint_option_cell(self, p: QPainter, r: QRectF, kind: str, o: Option, b: Build, u: float,
                            owned: set[int] | None) -> None:
@@ -152,9 +155,8 @@ class BuildCards(Canvas):
         else:
             self._text(p, line1, f"{signed(o.gain)}%p", 14 * u, TAG_COLORS.get(o.tag, MUTED), LEFT, QFont.Black)
             self._text(p, line2, f"{signed(o.lo)}~{signed(o.hi)} · {short_count(o.games)}", 11 * u, MUTED, LEFT)
-            verdict = "정석보다 높은 쪽" if o.tag in ABOVE else "정석보다 낮은 쪽" if o.tag == "worse" else "정석과 비슷"
-            tip = (f"{name}: {verdict}. 정석과의 승률 차이 {signed(o.gain)}%p (80% 구간 {signed(o.lo)}~{signed(o.hi)}), "
-                   f"{o.share:.0%}가 고름, {o.games:,}판")
+            tip = (f"{name}: {VERDICTS.get(o.tag, o.tag)}. 정석과의 승률 차이 추정 {signed(o.gain)}%p "
+                   f"(80% 구간 {signed(o.lo)}~{signed(o.hi)}), {o.share:.0%}가 고름, {o.games:,}판")
         page = b.rune_pages.get(o.id) if kind == PERK else None
         if page:
             tip += "\n" + " · ".join(self.items.name(PERK, i) for i in page[1:6])
@@ -269,13 +271,12 @@ class BuildPanel(BuildCards):
         if self.build:
             owned = self.owned()
             y += self._paint_popular(p, x, y, w, self.build, u, owned) + 10 * u
-            if self.build.choices:  # 승률 카드가 있으면 "더 고르는 것"은 남는 자리만큼만
-                y += self._paint_choices(p, x, y, w, self.build, u, owned) + 10 * u
-                shifts = self._paint_shifts(p, x, y, w, self.build, u, owned,
-                                            self.height() - y - self._bought_height(u) - 20 * u)
-                y += shifts + 10 * u if shifts else 0.0
-            else:
-                y += self._paint_shifts(p, x, y, w, self.build, u, owned) + 10 * u
+            if self.build.choices:
+                bought = [x.item for x in self.game.purchases] if self.game else []
+                y += self._paint_choices(p, x, y, w, self.build, u, owned, bought) + 10 * u
+            # "더 고르는 것"은 내가 산 아이템 칸을 밀어내지 않는 만큼만
+            shifts = self._paint_shifts(p, x, y, w, self.build, u, owned, self.height() - y - self._bought_height(u) - 20 * u)
+            y += shifts + 10 * u if shifts else 0.0
         self._paint_bought(p, x, y, w, u)
 
     def _bought_height(self, u: float) -> float:

@@ -269,8 +269,9 @@ def test_pair_model_is_loaded_by_version_and_is_symmetric(tmp_path):
     assert m.win_rate(a, b, 1) + m.win_rate(b, a, -1) == pytest.approx(1)  # 같은 경기를 양쪽에서 봐도 같다
     assert m.win_rate({"BOTTOM": 41}, {"TOP": 12}) == m.win_rate({"BOTTOM": 41}, {"TOP": 12})  # 채우기가 매번 같다
     assert m.win_rate({"TOP": 99}, {}) > m.win_rate({}, {})  # 그 포지션에서 못 본 챔피언은 포지션을 가리지 않은 값
-    path.write_text(json.dumps(pair_data(shape={})), encoding="utf-8")
-    assert DraftModel.load(path) is None  # 깨진 파일
+    for broken in (json.dumps(pair_data(shape={})), "[]", json.dumps(pair_data(games=1e999))):
+        path.write_text(broken, encoding="utf-8")
+        assert DraftModel.load(path) is None  # 깨진 파일
 
 
 def test_pair_terms_have_the_right_sign_and_add_up():
@@ -330,4 +331,5 @@ def test_view_shows_reasons_and_build_choices(qapp, tmp_path, live):
     text = v.text()
     assert "근거: 아군 #51 +" in text and " / 맞상대 #41 -" in text and "검증 AUC 0.550" in text
     assert "정석과 견준 승률 (Master+ 16.19-16.23, 900 games)" in text and "[정석, 80%가 고름, 500판]" in text
-    assert "신발 · 상대 피해가 물리 위주일 때: #3047 [높은 쪽 +0.9%p, 80% 구간 -0.2~+2.0, 500판]" in text
+    assert "신발 · 상대 피해가 물리 위주일 때: #3047 [정석보다 높을 가능성 +0.9%p, 80% 구간 -0.2~+2.0, 500판]" in text
+    assert "- 핵심 룬: #8008 [정석, 80%가 고름, 500판] / 표본이 충분한 다른 선택지 없음" in text

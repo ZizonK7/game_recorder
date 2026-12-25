@@ -462,10 +462,10 @@ class DraftView(BuildCards):
                 right -= width + 10 * u
 
     def _reason(self, reason) -> str:
-        """근거 한 조각: "VS 징크스 +1.2" (승률 %p 어림값)."""
+        """근거 한 조각: "VS 징크스 +1.2%p" (그 항이 예상 승률을 움직인 어림값)."""
         head = {"base": "BASE", "shape": "COMP", "ally": "WITH"}.get(reason.kind, "VS")
         who = f" {self.name(reason.champion)}" if reason.champion else ""
-        return f"{head}{who} {reason.points:+.1f}"
+        return f"{head}{who} {reason.points:+.1f}%p"
 
     # ---- 가운데 띠
     def _paint_header(self, p: QPainter, r: QRectF, center_w: float, u: float) -> None:

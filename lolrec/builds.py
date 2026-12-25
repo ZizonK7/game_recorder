@@ -25,8 +25,13 @@ ROLES = {"top": "TOP", "jungle": "JUNGLE", "middle": "MIDDLE", "bottom": "BOTTOM
 MIN_SHIFT = 0.03  # 평소보다 이만큼(3%p)은 더 골라야 보여준다
 PREPARING, NO_CHAMPION, NO_SHIFT = "준비 중", "이 챔피언은 자료가 없습니다", "평소와 비슷합니다"
 ROLE_ORDER = ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")
-MIN_SEEN = 3       # 상대가 이만큼은 보여야 상대 조합에 맞춘 목록을 쓴다
-ABOVE = ("better", "lean")  # 정석보다 위에 놓는 딱지: 구간이 0 을 넘거나, 높을 가능성이 큰 쪽
+MIN_SEEN, MIN_SEEN_RANGED = 2, 3  # 상대가 이만큼은 보여야 조합에 맞춘 목록을 쓴다 (원거리 위주라는 판단은 셋부터)
+VERDICTS = {"better": "정석보다 높음(80% 구간이 0 위)", "lean": "정석보다 높을 가능성", "similar": "차이 불확실",
+            "worse": "정석보다 낮음(80% 구간이 0 아래)"}
+CONTEXT_NOTES = {"vs_frontline": "상대에 근접 챔피언이 많을 때", "vs_ranged": "상대가 원거리 위주일 때",
+                 "vs_laner_melee": "맞상대(추정)가 근접일 때", "vs_laner_ranged": "맞상대(추정)가 원거리일 때",
+                 "vs_ad": "상대 피해가 물리 위주일 때", "vs_ap_cc": "상대에 마법 피해나 군중 제어가 많을 때",
+                 "vs_tanks": "상대에 탱커가 둘 이상일 때"}
 # 갈래마다 볼 상황 (앞의 것 먼저). 상황별 목록은 기본 목록과 다른 말을 할 때만 파일에 들어 있다
 CONTEXTS = {"rune": ("vs_frontline", "vs_ranged", "vs_laner_melee", "vs_laner_ranged"), "start": (),
             "boots": ("vs_ad", "vs_ap_cc"), "first": ("vs_frontline", "vs_ranged"), "second": ("vs_tanks",)}
@@ -105,16 +110,18 @@ class Build:
         picked = {o.id for c in self.choices if c.slot == "rune" for o in c.options}
         return {i for page in self.runes for i in page.perks} | {s.id for s in self.rune_shifts} | picked
 
-    def shown_choices(self, owned: set[int] | None = None) -> list[Choice]:
-        """화면에 낼 갈래. 둘째 아이템은 첫 아이템 하나에 딸린 것만: 게임 전에는 목록 맨 위의 첫 아이템,
-        게임 중(owned)에는 내가 산 첫 아이템. 게임 중에는 이미 바꿀 수 없는 룬과 시작 아이템을 뺀다."""
-        seconds = [c for c in self.choices if c.slot == "second"]
+    def shown_choices(self, bought: list[int] | None = None) -> list[Choice]:
+        """화면에 낼 갈래. bought 는 게임 중에 내가 산 아이템(산 순서대로), 게임 전이면 None.
+
+        둘째 아이템은 첫 아이템 하나에 딸린 것만 낸다: 자료에 있는 첫 아이템 가운데 내가 가장 먼저 산 것,
+        아직 없으면 목록 맨 위의 첫 아이템 (어느 것 뒤인지는 줄에 함께 그린다).
+        게임 중에는 이미 바꿀 수 없는 룬과 시작 아이템을 뺀다."""
+        seconds = {c.after: c for c in self.choices if c.slot == "second"}
         first = next((c for c in self.choices if c.slot == "first"), None)
         top = first.options[0].id if first and first.options else 0
-        second = (next((c for c in seconds if owned and c.after in owned), None)
-                  or next((c for c in seconds if c.after == top), None))
-        skip = ("second",) if owned is None else ("second", "rune", "start")
-        return [c for c in self.choices if c.slot not in skip] + ([second] if second else [])
+        mine = next((i for i in bought or () if i in seconds), top)
+        skip = ("second",) if bought is None else ("second", "rune", "start")
+        return [c for c in self.choices if c.slot not in skip] + ([seconds[mine]] if mine in seconds else [])
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -146,14 +153,20 @@ def situation(advice: dict, role: str, enemies: list[int]) -> set[str]:
     known = [traits[str(c)] for c in enemies if str(c) in traits][:5]
     out = set()
     if len(known) >= MIN_SEEN:
-        melee = sum(t[MELEE] for t in known) * 5 / len(known)
-        out |= {"vs_frontline"} if melee >= 3.0 else {"vs_ranged"} if melee <= 1.2 else set()
+        melee = sum(t[MELEE] for t in known) * 5 / len(known)  # 보이는 비율대로 다섯 명으로 늘린 근접 수
+        if melee >= 3.0:
+            out.add("vs_frontline")
+        elif melee <= 1.2 and len(known) >= MIN_SEEN_RANGED:
+            out.add("vs_ranged")
         mean_ap, mean_dmg, mean_cc = (float(x) for x in advice["mean"])
         rest = 5 - len(known)
         dmg = sum(t[DMG] for t in known) + rest * mean_dmg
         magic = (sum(t[AP] * t[DMG] for t in known) + rest * mean_ap * mean_dmg) / max(dmg, 1e-6)
         control = sum(t[CC] for t in known) + rest * mean_cc
-        out |= {"vs_ad"} if magic <= 0.34 else {"vs_ap_cc"} if magic >= 0.56 or control >= 6.5 else set()
+        if magic <= 0.34:
+            out.add("vs_ad")
+        if magic >= 0.56 or control >= 6.5:  # 물리 위주여도 군중 제어가 많으면 켜진다 (목록은 vs_ad 가 먼저)
+            out.add("vs_ap_cc")
     if sum(t[TANK] for t in known) >= 2:
         out.add("vs_tanks")
     if role in ROLE_ORDER and known:  # 맞상대: 내 포지션에 주로 가는 상대 챔피언
@@ -210,13 +223,14 @@ class BuildBook:
             return out
         try:
             self._fill(out, draft)
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError):
             log.warning("룬/아이템 자료의 형식이 잘못됨: 챔피언 %d", me.champion, exc_info=True)
             return Build(me.champion, out.role, popular_note=NO_CHAMPION, shift_note=NO_CHAMPION)
         return out
 
     def _fill(self, out: Build, draft: Draft) -> None:
         data, key = self.data, str(out.champion)
+        asked = out.role  # 밴픽에서 받은 내 포지션. 아래에서 인기 자료에 맞춰 바뀌어도 승률 자료는 이 포지션으로 찾는다
         roles = data["champions"].get(key) or {}
         if out.role not in roles:  # 포지션을 모르거나 자료에 없는 포지션이면 그 챔피언이 가장 많이 가는 곳
             out.role = max(roles, key=lambda r: roles[r].get("games", 0), default=out.role)
@@ -225,15 +239,15 @@ class BuildBook:
         if row:
             patch = row.get("patch") or data.get("patch", "")
             out.source = f"{data.get('tier', '')} {patch}, {int(row.get('games', 0)):,} games".strip()
-            out.runes = [RunePage(_ids(r["perks"]), float(r["share"])) for r in row.get("runes") or []][:2]
+            out.runes = [RunePage(_ids(r["perks"]), float(r["share"])) for r in row.get("runes") or [] if r["perks"]][:2]
             out.items = [ItemPath(_ids(r.get("start")), _ids(r["core"]), float(r["share"]))
                          for r in row.get("items") or []][:3]
         enemies = [s.champion for s in draft.theirs if s.champion > 0]
         try:
-            self._advise(out, data.get("advice"), enemies)
-        except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+            self._advise(out, data.get("advice"), asked, enemies)
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError):
             log.warning("룬/아이템 승률 자료의 형식이 잘못됨: 챔피언 %d", out.champion, exc_info=True)
-            out.choices, out.rune_pages = [], {}
+            out.choices, out.rune_pages, out.choice_source = [], {}, ""
         if not data.get("model"):
             return
         table = (data["model"].get(key) or {}).get(out.role)
@@ -246,13 +260,13 @@ class BuildBook:
         out.shift_note = "" if out.rune_shifts or out.item_shifts else NO_SHIFT
 
     @staticmethod
-    def _advise(out: Build, advice: dict | None, enemies: list[int]) -> None:
-        """정석과 견준 승률. 이 챔피언/포지션의 자료가 없으면 아무것도 넣지 않는다."""
+    def _advise(out: Build, advice: dict | None, asked: str, enemies: list[int]) -> None:
+        """정석과 견준 승률. 내 포지션(asked)의 자료가 없으면 아무것도 넣지 않는다 (다른 포지션 것을 빌려 쓰지 않는다).
+        포지션을 모를 때만 그 챔피언이 가장 많이 가는 곳을 쓴다."""
         if not isinstance(advice, dict):
             return
         roles = (advice.get("champions") or {}).get(str(out.champion)) or {}
-        role = out.role if out.role in roles else "" if out.role else max(roles, key=lambda r: roles[r].get("games", 0),
-                                                                           default="")
+        role = asked or max(roles, key=lambda r: roles[r].get("games", 0), default="")
         cell = roles.get(role)
         if not cell:
             return
