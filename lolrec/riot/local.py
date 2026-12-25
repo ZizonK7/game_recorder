@@ -211,6 +211,14 @@ class LiveClient:
         data = self._get("playerlist")
         return data if isinstance(data, list) else []
 
+    def active_runes(self) -> list[int]:
+        """내 룬: 핵심 룬, 나머지 룬, 능력치 파편 순."""
+        data = self._get("activeplayerrunes")
+        if not isinstance(data, dict):
+            return []
+        rows = [*(data.get("generalRunes") or [data.get("keystone") or {}]), *(data.get("statRunes") or [])]
+        return [int(r["id"]) for r in rows if isinstance(r, dict) and r.get("id")]
+
     def is_available(self) -> bool:
         return self.game_stats() is not None
 

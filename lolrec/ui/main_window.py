@@ -15,24 +15,29 @@ import threading
 from PySide6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QRectF, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMainWindow, QMenu,
+    QAbstractButton, QAbstractItemView, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMainWindow, QMenu,
     QMessageBox, QProgressDialog, QPushButton, QSplitter, QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
 from .. import APP_DISPLAY_NAME, __version__
+from ..activity import ActivityLog
 from ..advisor import Advisor
 from ..analysis import queue_name
 from ..config import Settings, save_settings
 from ..draft import DRAFT_FILE, ChampionCatalog, DraftWatcher, load_draft
 from ..exporter import export_games
 from ..fetcher import MatchFetcher
+from ..index_file import write_index
+from ..items import ItemCatalog
+from ..live_game import LiveGameWatcher
 from ..paths import app_data_dir
 from ..storage import GameRow, Storage
 from ..watcher import (
     GameWatcher, PipelineCache, delete_videos, plan_keep_recent, plan_storage_limit,
 )
 from . import theme
+from .current_game import CurrentGame
 from .dashboard import Dashboard
 from .draft_view import DraftView
 from .icon import make_icon
@@ -42,7 +47,7 @@ from .settings_dialog import SettingsDialog
 
 log = logging.getLogger(__name__)
 
-API_STATUS = {"done": "✔", "pending": "대기", "failed": "실패", "no_key": "키 없음"}
+API_STATUS = {"done": "✔", "pending": "대기", "failed": "실패", "no_key": "키 없음", "missing": "없음"}
 VIDEO_STATUS = {"ready": "✔", "recording": "녹화 중", "processing": "정리 중", "failed": "실패", "none": "-"}
 
 
@@ -106,8 +111,11 @@ class MainWindow(QMainWindow):
         self.replay = InlineReplay(settings)
         self._pending_replay: tuple[str, float, float] | None = None  # 창이 안 보일 때 온 리플레이
         self.catalog = ChampionCatalog(app_data_dir() / "champions")
-        self.advisor = Advisor(storage, app_data_dir() / "draft_model.json")
-        self.drafts = DraftWatcher(self.catalog, self.advisor)
+        self.items = ItemCatalog(app_data_dir() / "items")
+        self.advisor = Advisor(storage, app_data_dir() / "draft_model.json", app_data_dir() / "builds.json")
+        self.drafts = DraftWatcher(self.catalog, self.advisor, self.items)
+        self.live_game = LiveGameWatcher(self.catalog, self.items)
+        self.activity = ActivityLog(storage)
         self.watcher.draft_provider = self.drafts.draft_for
         self._tab_before_draft: int | None = None  # 밴픽이 시작되기 전에 보던 탭
 
@@ -154,11 +162,22 @@ class MainWindow(QMainWindow):
 
         split = QSplitter(Qt.Horizontal)
         split.addWidget(list_panel)
-        # 죽으면 플레이어 자리에서 리플레이를 틀고, 닫으면 플레이어로 돌아온다
+        # 녹화한 경기의 영상과 밴픽을 번갈아 본다
+        self.saved_draft = DraftView(self.catalog, self.advisor)
         self.player_stack = QStackedWidget()
         self.player_stack.addWidget(self.player)
-        self.player_stack.addWidget(self.replay)
-        split.addWidget(self.player_stack)
+        self.player_stack.addWidget(self.saved_draft)
+        self.btn_draft = QPushButton()
+        self.btn_draft.clicked.connect(lambda: self._show_saved_draft(
+            self.player_stack.currentWidget() is not self.saved_draft))
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(4)
+        rv.addWidget(self.btn_draft, 0, Qt.AlignRight)
+        rv.addWidget(self.player_stack, 1)
+        split.addWidget(right)
+        self._show_saved_draft(False)
         split.setStretchFactor(0, 2)
         split.setStretchFactor(1, 5)
         split.setSizes([460, 940])
@@ -167,9 +186,9 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(split, "녹화")
         self.tabs.addTab(self.dashboard, "대시보드")
-        self.draft_view = DraftView(self.catalog, self.advisor)
-        self.tabs.addTab(self.draft_view, "밴픽")
-        self.tabs.currentChanged.connect(lambda i: self.dashboard.refresh() if i == 1 else None)
+        self.current = CurrentGame(self.catalog, self.items, self.advisor, self.replay, self.activity)
+        self.tabs.addTab(self.current, "현재 게임")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         self.setCentralWidget(self.tabs)
 
         self.rec_label = QLabel("")
@@ -197,10 +216,14 @@ class MainWindow(QMainWindow):
         self.watcher.death_replay_ready.connect(self._on_death_replay)
         self.watcher.respawned.connect(self.overlay.finish)
         self.watcher.replay_expired.connect(self._close_replay)
-        self.replay.closed.connect(lambda: self.player_stack.setCurrentWidget(self.player))
         self.drafts.updated.connect(self._on_draft_updated)
         self.drafts.ended.connect(self._on_draft_ended)
-        self.drafts.assets_changed.connect(self.draft_view.reload_assets)
+        for source in (self.drafts, self.live_game):
+            source.assets_changed.connect(self.current.reload_assets)
+            source.assets_changed.connect(self.saved_draft.reload_assets)
+        self.live_game.updated.connect(self.current.set_game)
+        self.live_game.items_changed.connect(lambda data: self.activity.add("items", **data))
+        self.live_game.ended.connect(self.current.end_game)
         self.fetcher.status.connect(self._set_status)
         self.fetcher.error.connect(self._show_error)
         self.fetcher.game_updated.connect(self._on_game_updated)
@@ -221,10 +244,39 @@ class MainWindow(QMainWindow):
             except OSError:
                 log.exception("자동 실행 설정 실패")
 
+        self._log_clicks()
         self.refresh_list()
+        self.activity.start()
         self.watcher.start()
         self.fetcher.start()
         self.drafts.start()
+        self.live_game.start()
+
+    def _log_clicks(self) -> None:
+        """이 창에서 누른 단추와 옮겨 다닌 위치를 남긴다. 설정 창은 따로 만들어지므로 들어가지 않는다."""
+        def log_button(b: QAbstractButton) -> None:
+            # 재생 단추처럼 누르면 글이 바뀌는 것은 누르기 전의 뜻을 알 수 있게 처음 글과 지금 글을 함께 남긴다
+            name = b.text() or b.toolTip()
+            b.clicked.connect(lambda on: self.activity.add(
+                "click", button=name, text=b.text(), **({"checked": on} if b.isCheckable() else {})))
+
+        for b in self.findChildren(QAbstractButton):
+            if b.text() or b.toolTip():
+                log_button(b)
+        self.player.timeline.seek_requested.connect(lambda sec: self.activity.add("seek", to=round(sec, 1)))
+        self.replay.slider.sliderReleased.connect(
+            lambda: self.activity.add("replay_seek", to=self.replay.slider.value() / 1000))
+
+    def _on_tab_changed(self, i: int) -> None:
+        self.activity.add("tab", name=self.tabs.tabText(i))
+        if i == 1:
+            self.dashboard.refresh()
+
+    def _show_saved_draft(self, on: bool) -> None:
+        if on:
+            self.player.player.pause()
+        self.player_stack.setCurrentWidget(self.saved_draft if on else self.player)
+        self.btn_draft.setText("영상 보기" if on else "밴픽 보기")
 
     def _watch_screen(self, screen) -> None:
         screen.geometryChanged.connect(lambda _g: self._update_screen_size())
@@ -312,12 +364,13 @@ class MainWindow(QMainWindow):
                 self.dashboard.show_gold_diff(g.match_id, g.puuid or "", g.riot_id or "")
             return
         self._loaded = key
-        self._close_replay()
-        if not self.draft_view.live:
-            started = f"{g.started_dt:%m/%d %H:%M}" if g.started_dt else ""
-            self.draft_view.set_draft(load_draft(folder / DRAFT_FILE) if folder else None,
-                                      title=started,
-                                      empty_text="이 경기에는 저장된 밴픽이 없습니다")
+        self.activity.add("open", match_id=g.match_id, video=bool(video))
+        draft = load_draft(folder / DRAFT_FILE) if folder else None
+        self.saved_draft.set_draft(draft, title=f"{g.started_dt:%m/%d %H:%M}" if g.started_dt else "",
+                                   empty_text="이 경기에는 저장된 밴픽이 없습니다")
+        self.btn_draft.setEnabled(draft is not None)
+        self.btn_draft.setToolTip("" if draft else "이 경기에는 저장된 밴픽이 없습니다")
+        self._show_saved_draft(False)
         self.player.load(Path(video) if video else None, events_file, title)
         self.dashboard.show_gold_diff(g.match_id, g.puuid or "", g.riot_id or "")
 
@@ -338,7 +391,8 @@ class MainWindow(QMainWindow):
             msg = f"선택한 {len(games)}개 경기의 영상을 삭제할까요?\n경기 기록과 원본 데이터는 남습니다."
         else:
             msg = (f"선택한 {len(games)}개 경기를 완전히 삭제할까요?\n"
-                   "영상, 녹화 폴더(이벤트 포함), 경기 기록, 원본 API 데이터(match/timeline JSON)가 모두 삭제됩니다.")
+                   "영상, 녹화 폴더(이벤트 포함), 경기 기록, 원본 API 데이터(match/timeline JSON), "
+                   "이 경기의 랭크와 선택 기록이 모두 삭제됩니다.")
         if QMessageBox.question(self, "삭제", msg) != QMessageBox.Yes:
             return
         self.player.unload()
@@ -361,6 +415,9 @@ class MainWindow(QMainWindow):
                 # 같은 경기를 이어서 녹화한 다른 행이 없을 때만 원본 데이터 삭제
                 if g.match_id and self.storage.find_by_match_id(g.match_id) is None:
                     self.storage.delete_raw(g.match_id)
+                    self.activity.flush()
+                    self.storage.delete_match_logs(g.match_id)
+        write_index(self.storage)
         self.refresh_list()
         if skipped:
             self._set_status(f"녹화/정리 중인 {skipped}개 경기는 삭제하지 않았습니다")
@@ -473,6 +530,7 @@ class MainWindow(QMainWindow):
             error = str(e)
         self.settings.raw_data_dir = str(self.storage.data_dir)
         self.settings.raw_data_fallbacks = [str(d) for d in self.storage.fallback_dirs]
+        write_index(self.storage)
         if result is not None and result.unreachable and not result.failed:
             QMessageBox.warning(
                 self, "저장 위치",
@@ -503,7 +561,9 @@ class MainWindow(QMainWindow):
         self._set_status(text)
         self.tray.showMessage(APP_DISPLAY_NAME, text, QSystemTrayIcon.Warning, 5000)
 
-    def _on_recording_started(self, _gid: int) -> None:
+    def _on_recording_started(self, gid: int) -> None:
+        game = self.storage.get_game(gid)
+        self.activity.bind(game.match_id if game else None)
         self.rec_label.setText("● REC")
         self.rec_label.setStyleSheet(f"color: {theme.LOSS}; font-weight: 700; padding-right: 8px;")
         self.tray.setIcon(make_icon(True))
@@ -538,28 +598,24 @@ class MainWindow(QMainWindow):
             return
         clip, self._pending_replay = self._pending_replay, None
         self.player.player.pause()
-        self.player_stack.setCurrentWidget(self.replay)
-        self.tabs.setCurrentIndex(0)
-        self.replay.play_clip(*clip)
+        self.tabs.setCurrentWidget(self.current)
+        self.current.play_replay(*clip)
 
     def _close_replay(self) -> None:
         self._pending_replay = None
         self.replay.finish()
 
     def _on_draft_updated(self, draft) -> None:
-        if not self.draft_view.live:  # 새 밴픽이 시작됨
-            self._tab_before_draft = self.tabs.currentIndex()
+        before = self.tabs.currentIndex()
+        if self.current.set_draft(draft):  # 새 밴픽이 시작됨
+            self._tab_before_draft = before
             self.player.player.pause()
-            self.tabs.setCurrentWidget(self.draft_view)
-        self.draft_view.set_draft(draft, live=True)
+            self.tabs.setCurrentWidget(self.current)
 
     def _on_draft_ended(self, started: bool) -> None:
-        """게임이 시작되면 완성된 밴픽을 그대로 보여주고, 취소되면 보던 탭으로 돌아간다."""
-        if started:
-            self.draft_view.set_live(False)
-            return
-        self.draft_view.set_draft(None, empty_text="밴픽이 취소되었습니다. 다시 시작되면 여기에 보입니다")
-        if self.tabs.currentWidget() is self.draft_view and self._tab_before_draft is not None:
+        """게임이 시작되면 그대로 게임 화면으로 이어지고, 취소되면 보던 탭으로 돌아간다."""
+        self.current.end_draft(started)
+        if not started and self.tabs.currentWidget() is self.current and self._tab_before_draft is not None:
             self.tabs.setCurrentIndex(self._tab_before_draft)
 
     # ------------------------------------------------------------------ window
@@ -617,8 +673,10 @@ class MainWindow(QMainWindow):
     def _shutdown_worker(self) -> None:
         try:
             self.drafts.stop()
+            self.live_game.stop()
             self.watcher.stop()  # 영상 정리까지 끝날 때까지 대기
             self.shutdown_clean = self.fetcher.stop()  # API 작업자가 실제로 끝났는지
+            self.activity.stop()
         except Exception:
             log.exception("종료 처리 중 오류")
         finally:

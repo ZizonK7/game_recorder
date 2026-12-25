@@ -391,7 +391,7 @@ class InlineReplay(_ReplayPlayer, QWidget):
         title = QLabel("데스 리플레이")
         title.setStyleSheet("background: transparent; color: white; padding: 6px 10px; font-size: 15px; font-weight: 600;")
         self.btn_close = QPushButton("닫기")
-        self.btn_close.setToolTip("녹화 화면으로 돌아가기")
+        self.btn_close.setToolTip("조합 화면으로 돌아가기")
         self.btn_close.clicked.connect(self.finish)
         header = QWidget()
         header.setObjectName("replayHeader")

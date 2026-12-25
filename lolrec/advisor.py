@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .analysis import find_me
+from .builds import BuildBook
 from .draft import Draft
 from .draft_model import DraftModel
 from .storage import Storage
@@ -92,7 +93,8 @@ class _Stats:
 
 
 class Advisor:
-    def __init__(self, storage: Storage, model_path: Path | None = None):
+    def __init__(self, storage: Storage, model_path: Path | None = None, builds_path: Path | None = None):
+        self.builds = BuildBook(builds_path)
         self.storage = storage
         self.model_path = model_path
         self.model: DraftModel | None = None
@@ -103,7 +105,7 @@ class Advisor:
 
     def refresh(self) -> bool:
         """새로 저장된 경기와 모델 파일을 읽는다 (백그라운드 스레드에서). 바뀌었으면 True."""
-        changed = self._refresh_model()
+        changed = self._refresh_model() | self.builds.refresh()
         for g in self.storage.list_games():
             if not g.match_id or g.api_status != "done" or g.match_id in self._cache:
                 continue

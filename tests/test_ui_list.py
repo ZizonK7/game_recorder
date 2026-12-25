@@ -5,7 +5,9 @@ from PySide6.QtWidgets import QMessageBox
 
 from lolrec.config import Settings
 from lolrec.draft import DraftWatcher
+from lolrec.activity import ActivityLog
 from lolrec.fetcher import MatchFetcher
+from lolrec.live_game import LiveGame, LiveGameWatcher, Purchase
 from lolrec.storage import Storage
 from lolrec.ui import main_window as mw
 from lolrec.watcher import GameWatcher
@@ -18,6 +20,8 @@ def window(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(GameWatcher, "start", lambda self: None)
     monkeypatch.setattr(MatchFetcher, "start", lambda self: None)
     monkeypatch.setattr(DraftWatcher, "start", lambda self: None)  # 실제 롤 클라이언트에 접속하지 않게
+    monkeypatch.setattr(LiveGameWatcher, "start", lambda self: None)
+    monkeypatch.setattr(ActivityLog, "start", lambda self: None)
     monkeypatch.setattr(mw, "app_data_dir", lambda: tmp_path / "appdata")
     monkeypatch.setattr(mw, "save_settings", lambda s: None)
     monkeypatch.setattr(mw, "set_autostart", lambda enabled: None)  # 실제 레지스트리를 건드리지 않게
@@ -409,11 +413,12 @@ def test_death_replay_plays_inside_app_and_stays_after_respawn(window, replay_lo
     window.tabs.setCurrentIndex(1)
     window.watcher.death_replay_ready.emit("a.mp4", 1.0, 10.0)
     assert replay_log == [("a.mp4", 1.0, 10.0)]
-    assert window.tabs.currentIndex() == 0 and window.player_stack.currentWidget() is window.replay
+    stage = window.current.stage
+    assert window.tabs.currentWidget() is window.current and stage.currentWidget() is window.replay
     window.watcher.respawned.emit()
-    assert window.player_stack.currentWidget() is window.replay
-    window.watcher.replay_expired.emit()  # 게임이 끝나면 파일을 놓고 녹화 화면으로
-    assert window.player_stack.currentWidget() is window.player
+    assert stage.currentWidget() is window.replay
+    window.watcher.replay_expired.emit()  # 게임이 끝나면 파일을 놓고 조합 화면으로
+    assert stage.currentWidget() is window.current.draft_view
 
 
 def test_death_replay_waits_while_window_is_hidden(window, replay_log):
@@ -436,27 +441,105 @@ def test_death_replay_overlay_setting(window, replay_log):
     assert replay_log == [("overlay", "a.mp4", 1.0, 10.0)]
 
 
-def test_draft_tab_follows_champ_select(window, tmp_path):
-    from lolrec.draft import DRAFT_FILE, Draft, Slot, save_draft
+def _draft(me=2, game_id=6, locked=True):
+    from lolrec.draft import Draft, Slot
+
+    return Draft(game_id=game_id, mine=[Slot(champion=me, position="bottom", is_me=True, locked=locked)],
+                 theirs=[Slot(champion=3, locked=True)], my_bans=[9], time_left=5, time_total=30)
+
+
+def _live(me=2, purchases=()):
+    from lolrec.draft import Slot
+
+    return LiveGame(me, "bottom", 30.0, [x.item for x in purchases], list(purchases), [8008],
+                    [Slot(champion=me, is_me=True, locked=True, position="bottom")], [Slot(champion=3, locked=True)])
+
+
+def _activity(window):
+    import json
+
+    window.activity.flush()
+    rows = window.storage._conn.execute("SELECT kind, match_id, session, data FROM activity ORDER BY id").fetchall()
+    return [(r["kind"], r["match_id"], r["session"], json.loads(r["data"])) for r in rows]
+
+
+def test_saved_draft_is_shown_next_to_the_video(window, tmp_path):
+    from lolrec.draft import DRAFT_FILE, save_draft
 
     folder = tmp_path / "g"
     folder.mkdir()
-    save_draft(folder / DRAFT_FILE, Draft(game_id=5, mine=[Slot(champion=1, is_me=True)]))
-    window.storage.create_game(match_id="KR_1", started_at="2026-10-01", status="none", folder=str(folder))
+    save_draft(folder / DRAFT_FILE, _draft(game_id=5))
+    st = window.storage
+    st.create_game(match_id="KR_1", started_at="2026-10-02", status="none", folder=str(folder))
+    st.create_game(match_id="KR_2", started_at="2026-10-01", status="none")
     window.refresh_list()
     window.table.selectRow(0)
-    assert window.draft_view.draft.game_id == 5 and not window.draft_view.live
+    assert window.saved_draft.draft.game_id == 5 and window.current.draft_view.draft is None
+    assert window.player_stack.currentWidget() is window.player  # 영상이 먼저
+    window.btn_draft.click()
+    assert window.player_stack.currentWidget() is window.saved_draft and window.btn_draft.text() == "영상 보기"
+    window.table.selectRow(1)  # 밴픽이 없는 경기
+    assert window.player_stack.currentWidget() is window.player and not window.btn_draft.isEnabled()
 
-    live = Draft(game_id=6, mine=[Slot(champion=2)], time_left=5, time_total=30)
-    window.drafts.updated.emit(live)
-    assert window.tabs.currentWidget() is window.draft_view and window.draft_view.live
+
+def test_current_game_tab_follows_champ_select(window):
+    view = window.current.draft_view
+    window.drafts.updated.emit(_draft())
+    assert window.tabs.currentWidget() is window.current and view.live and window.current.panel.isHidden()
     window.tabs.setCurrentIndex(0)
-    window.drafts.updated.emit(live)
+    window.drafts.updated.emit(_draft())
     assert window.tabs.currentIndex() == 0  # 밴픽 중에 직접 옮긴 탭은 되돌리지 않는다
-    window.tabs.setCurrentWidget(window.draft_view)
+    window.tabs.setCurrentWidget(window.current)
     window.drafts.ended.emit(False)  # 닷지
-    assert window.tabs.currentIndex() == 0 and window.draft_view.draft is None
+    assert window.tabs.currentIndex() == 0 and view.draft is None
 
-    window.drafts.updated.emit(live)
+    window.drafts.updated.emit(_draft())
     window.drafts.ended.emit(True)
-    assert window.draft_view.draft is live and not window.draft_view.live
+    assert not view.live and not window.current.panel.isHidden()
+    window.live_game.updated.emit(_live(purchases=[Purchase(1055, 12.0)]))
+    assert view.draft.my_bans == [9] and window.current.panel.owned() == {1055}
+    window.live_game.ended.emit()
+    assert window.current.panel.ended and view.draft is not None  # 다음 밴픽까지 남는다
+
+
+def test_current_game_follows_the_real_game(window):
+    view, panel = window.current.draft_view, window.current.panel
+    window.live_game.updated.emit(_live(me=7))  # 게임 도중에 앱을 켬
+    assert view.draft.me.champion == 7 and not panel.isHidden()
+    window.live_game.ended.emit()
+
+    window.drafts.updated.emit(_draft())
+    window.live_game.updated.emit(_live(purchases=[Purchase(1055, 1.0)]))  # 밴픽이 끝났다는 신호보다 먼저 옴
+    window.drafts.ended.emit(True)
+    assert not view.live and panel.owned() == {1055}
+    window.live_game.ended.emit()
+
+    window.drafts.updated.emit(_draft())
+    session = window.activity.session
+    window.live_game.ended.emit()  # 지난 게임이 끝난 것을 늦게 알아챔
+    assert view.live and window.activity.session == session
+
+
+def test_choices_are_logged_with_the_match(window):
+    gid = window.storage.create_game(match_id="KR_6", started_at="2026-10-01", status="recording")
+    window.drafts.updated.emit(_draft(locked=False))
+    window.drafts.updated.emit(_draft(locked=False))  # 달라진 것이 없으면 남기지 않는다
+    window.drafts.updated.emit(_draft())
+    window.current.draft_view.copy_btn.click()
+    window.drafts.ended.emit(True)
+    window.watcher.recording_started.emit(gid)
+    window.live_game.updated.emit(_live())
+    window.live_game.items_changed.emit({"time": 12.0, "added": [1055], "removed": [], "items": [1055]})
+    window.live_game.ended.emit()
+    window.drafts.updated.emit(_draft())  # 다음 판
+    rows = _activity(window)
+    first = [r for r in rows if r[2] == rows[0][2]]
+    kinds = [r[0] for r in first]
+    assert kinds.count("draft") == 2 and kinds.count("hover") == kinds.count("pick") == 1
+    assert {"draft_start", "click", "draft_end", "build", "game", "items", "game_end"} <= set(kinds)
+    assert {r[1] for r in first} == {"KR_6"}  # 녹화가 시작되기 전의 밴픽 기록에도 경기 번호가 붙는다
+    assert next(r for r in first if r[0] == "click")[3]["button"] == "COPY TEXT"
+    assert {r[1] for r in rows if r[2] != rows[0][2]} == {None}
+
+    window.storage.delete_match_logs("KR_6")
+    assert not [r for r in _activity(window) if r[1] == "KR_6"]

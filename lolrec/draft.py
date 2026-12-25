@@ -42,6 +42,7 @@ class Slot:
     is_me: bool = False
     order: int = 0          # 몇 번째로 뽑힌 챔피언인지 (0 = 아직이거나 모름)
     turn: int = 0           # 아직 안 뽑았으면 몇 번째로 뽑을 차례인지 (픽 순서를 바꾸면 달라진다)
+    ban: int = 0            # 이 사람이 밴한 챔피언 (0 = 아직이거나 모름, NO_BAN = 밴 안 함)
 
 
 @dataclass
@@ -87,6 +88,7 @@ def parse_session(session: dict, now_ms: float | None = None) -> Draft:
 
     steps: list[dict] = []
     bans: dict[str, list[int]] = {MINE: [], THEIRS: []}
+    banned: dict[int, int] = {}
     active: dict[int, str] = {}
     locked: set[int] = set()
     turns: dict[int, int] = {}
@@ -121,6 +123,7 @@ def parse_session(session: dict, now_ms: float | None = None) -> Draft:
             value = (champ if done and champ > 0 else NO_BAN) if shown else 0
             bans[team].append(value)
             if shown:
+                banned[cell] = value
                 steps.append({"team": team, "type": "ban", "champion": value})
 
     raw_bans = session.get("bans") or {}
@@ -142,7 +145,8 @@ def parse_session(session: dict, now_ms: float | None = None) -> Draft:
             champ = max(0, int(p.get("championPickIntent") or 0))
         return Slot(cell=cell, position=(p.get("assignedPosition") or "").lower(), champion=max(0, champ),
                     locked=done and champ > 0, active=active.get(cell, ""),
-                    is_me=team == MINE and cell == local, order=order.get((team, champ), 0) if done else 0, turn=0 if done else turns.get(cell, 0))
+                    is_me=team == MINE and cell == local, order=order.get((team, champ), 0) if done else 0,
+                    turn=0 if done else turns.get(cell, 0), ban=banned.get(cell, 0))
 
     timer = session.get("timer") or {}
     total = max(0.0, float(timer.get("totalTimeInPhase") or 0))
@@ -201,6 +205,19 @@ ENGLISH_NAMES = {
 
 def english_name(alias: str) -> str:
     return ENGLISH_NAMES.get(alias) or re.sub(r"(?<=[a-z])(?=[A-Z])", " ", alias)
+
+
+def write_file(dst: Path, data: bytes) -> bool:
+    """쓰다가 끊겨도 깨진 파일이 남지 않게 임시 파일로 쓴 뒤 바꾼다."""
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(dst.name + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(dst)
+        return True
+    except OSError:
+        log.warning("그림 저장 실패: %s", dst, exc_info=True)
+        return False
 
 
 class ChampionCatalog:
@@ -286,7 +303,7 @@ class ChampionCatalog:
         except (KeyError, TypeError, ValueError):
             self._failed.add(("traits", champ))
             return False
-        self._write(self.folder / "traits.json", json.dumps(self._traits).encode("utf-8"))
+        write_file(self.folder / "traits.json", json.dumps(self._traits).encode("utf-8"))
         return True
 
     def _load_names(self, lcu: LcuClient) -> bool:
@@ -303,8 +320,8 @@ class ChampionCatalog:
         if not names or (names, aliases) == (self.names, self.aliases):
             return False
         self.names, self.aliases = names, aliases
-        self._write(self.folder / "aliases.json", json.dumps(aliases).encode("utf-8"))
-        self._write(self.folder / "names.json", json.dumps(names, ensure_ascii=False).encode("utf-8"))
+        write_file(self.folder / "aliases.json", json.dumps(aliases).encode("utf-8"))
+        write_file(self.folder / "names.json", json.dumps(names, ensure_ascii=False).encode("utf-8"))
         return True
 
     def _fetch(self, lcu: LcuClient, kind: str, champ: int, url: str | None) -> bool:
@@ -312,21 +329,10 @@ class ChampionCatalog:
         if (kind, champ) in self._failed or dst.exists():
             return False
         data = lcu.get_bytes(url) if url else None
-        if data and self._write(dst, data):
+        if data and write_file(dst, data):
             return True
         self._failed.add((kind, champ))
         return False
-
-    def _write(self, dst: Path, data: bytes) -> bool:
-        try:
-            self.folder.mkdir(parents=True, exist_ok=True)
-            tmp = dst.with_name(dst.name + ".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(dst)
-            return True
-        except OSError:
-            log.warning("챔피언 그림 저장 실패: %s", dst, exc_info=True)
-            return False
 
 
 # --------------------------------------------------------------------------- 감시
@@ -339,9 +345,10 @@ class DraftWatcher(QObject):
     # 밴픽이 끝난 뒤에도 그 밴픽이 "지금 게임의 것"인 상태
     GAME_PHASES = {"GameStart", "InProgress", "Reconnect"}
 
-    def __init__(self, catalog: ChampionCatalog, advisor=None):
+    def __init__(self, catalog: ChampionCatalog, advisor=None, items=None):
         super().__init__()
         self.catalog = catalog
+        self.items = items      # items.ItemCatalog (추천 룬/아이템 그림)
         self.advisor = advisor  # advisor.Advisor (없으면 추천 없이 밴픽만)
         self.last: Draft | None = None
         self._live = False
@@ -406,7 +413,11 @@ class DraftWatcher(QObject):
                 d.pickable = self._read_pickable(d)
                 self.updated.emit(d)
                 pool = self.advisor.pool(d.me.position) if self.advisor and d.me else []
-                if self.catalog.ensure(self._lcu, d.champions(), set(d.picks()), pool):
+                got = self.catalog.ensure(self._lcu, d.champions(), set(d.picks()), pool)
+                build = self.advisor.builds.build(d) if self.advisor and self.items else None
+                if build:
+                    got |= self.items.ensure(self._lcu, build.item_ids(), build.perk_ids())
+                if got:
                     self.assets_changed.emit()
             return 0.5
         started = phase in self.GAME_PHASES

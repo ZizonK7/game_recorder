@@ -6,6 +6,7 @@ import logging
 import queue
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
@@ -13,6 +14,7 @@ from PySide6.QtCore import QObject, Signal
 from . import analysis
 from . import events as ev
 from .config import Settings, get_api_key
+from .index_file import write_index
 from .riot.api import RequestCancelled, RiotApi, RiotApiError
 from .storage import Storage
 
@@ -20,6 +22,10 @@ log = logging.getLogger(__name__)
 
 # 경기 직후에는 데이터가 아직 없을 수 있어(404) 간격을 두고 재시도
 RETRY_DELAYS = [20, 30, 30, 60, 60, 120, 120, 300]
+# 이만큼 지난 경기가 없다고(404) 나오면 앞으로도 없다. 켤 때마다 다시 요청하면 API 한도만 쓴다
+GIVE_UP_AFTER = timedelta(days=1)
+NO_API_QUEUES = {3140}  # 연습 모드: Riot API 에 올라오지 않는다
+MISSING_NOTE = "Riot API 에 없는 경기입니다 (연습 모드 등)"
 
 
 class MatchFetcher(QObject):
@@ -71,6 +77,7 @@ class MatchFetcher(QObject):
 
     # ------------------------------------------------------------------ loop
     def _run(self) -> None:
+        write_index(self.storage)
         delayed: list[tuple[float, tuple]] = []
         while not self._stop.is_set():
             now = time.monotonic()
@@ -108,6 +115,9 @@ class MatchFetcher(QObject):
         game = self.storage.get_game(gid)
         if game is None or not game.match_id:
             return None
+        if game.queue_id in NO_API_QUEUES:
+            self._mark_missing(gid)
+            return None
         api = self.api()
         if api is None:
             self.storage.update_game(gid, api_status="no_key")
@@ -119,6 +129,9 @@ class MatchFetcher(QObject):
             match = api.match(game.match_id)
             timeline = api.timeline(game.match_id)
         except RiotApiError as e:
+            if e.status == 404 and game.started_dt and datetime.now() - game.started_dt > GIVE_UP_AFTER:
+                self._mark_missing(gid)
+                return None
             if e.status in (404, 0, 429, 500, 502, 503, 504) and attempt < len(RETRY_DELAYS) - 1:
                 self.status.emit(f"경기 데이터 대기 중... ({game.match_id})")
                 return RETRY_DELAYS[attempt + 1]
@@ -130,6 +143,10 @@ class MatchFetcher(QObject):
         self._apply_match(gid, match, timeline)
         self.status.emit(f"경기 데이터 저장 완료 ({game.match_id})")
         return None
+
+    def _mark_missing(self, gid: int) -> None:
+        self.storage.update_game(gid, api_status="missing", note=MISSING_NOTE)
+        self.game_updated.emit(gid)
 
     def _apply_match(self, gid: int, match: dict, timeline: dict | None) -> None:
         game = self.storage.get_game(gid)
@@ -167,6 +184,7 @@ class MatchFetcher(QObject):
                     kept.append(e)
                 meta["timeline_merged"] = True
                 ev.save_events(events_file, kept, offset, meta)
+        write_index(self.storage)
         self.game_updated.emit(gid)
 
     def _import(self, count: int, queue_id: int | None) -> None:
@@ -206,8 +224,6 @@ class MatchFetcher(QObject):
             else:
                 info = match.get("info") or {}
                 start_ms = info.get("gameStartTimestamp") or info.get("gameCreation") or 0
-                from datetime import datetime
-
                 gid = self.storage.create_game(
                     match_id=mid, game_id=info.get("gameId"), platform=mid.split("_")[0],
                     queue_id=info.get("queueId"), puuid=puuid, riot_id=riot_id,

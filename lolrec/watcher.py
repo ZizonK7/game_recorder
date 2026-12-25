@@ -22,7 +22,9 @@ from PySide6.QtCore import QObject, Signal
 from . import events as ev
 from .config import Settings, save_settings
 from .draft import DRAFT_FILE, save_draft
+from .index_file import write_index
 from .paths import audio_helper_path, ffmpeg_path
+from .ranks import Rank, read_rank
 from .recorder.audio import GameAudioCapture
 from .recorder.ffmpeg import (
     PIPELINE_REVISION, FfmpegRecorder, Pipeline, RecorderConfig, build_replay_clip, concat_segments,
@@ -112,6 +114,8 @@ class GameWatcher(QObject):
     error = Signal(str)
 
     POLL_SEC = 1.0
+    RANK_POLL_SEC = 10.0
+    RANK_WAIT_SEC = 600.0
 
     def __init__(self, settings: Settings, storage: Storage, pipelines: PipelineCache):
         super().__init__()
@@ -238,6 +242,7 @@ class GameWatcher(QObject):
                 s.puuid = ""  # 다른 계정으로 바뀌었을 수 있다
             save_settings(s)
 
+        rank_before = read_rank(lcu, info.queue_id)
         platform = normalize_platform(s.region if s.region != "auto" else info.region)
         me_name = self.live.active_player_name() or info.riot_id or s.riot_id
         players = self.live.player_list()
@@ -397,6 +402,8 @@ class GameWatcher(QObject):
         offset = statistics.median(offsets) if offsets else 0.0
         self.status_changed.emit("영상 정리 중...")
         self.storage.update_game(game_row, status="processing")
+        if match_id and rank_before and not self._stop.is_set():
+            self._start_worker(self._track_rank, (match_id, info.riot_id, info.queue_id, rank_before), name="rank")
         args = (game_row, ffmpeg, recorder.seg_dir, folder, collected, offset, me_name)
         if self._stop.is_set():
             # 앱 종료 중이면 정리가 끝날 때까지 기다린다
@@ -404,6 +411,24 @@ class GameWatcher(QObject):
             return
         self._start_worker(self._finalize, args, name="finalize")
         self._wait_game_end()
+
+    def _track_rank(self, match_id: str, riot_id: str, queue_id: int, before: Rank) -> None:
+        """경기 결과가 반영되면 (승+패가 한 판 늘면) 그때의 랭크를 이 경기에 남긴다. 다시하기면 늘지 않아 남지 않는다."""
+        deadline = time.monotonic() + self.RANK_WAIT_SEC
+        while time.monotonic() < deadline and not self._stop.wait(self.RANK_POLL_SEC):
+            lcu = LcuClient.connect()
+            now = read_rank(lcu, queue_id)
+            if now is None or now.games == before.games:
+                continue
+            me = lcu.current_summoner() or {}
+            if f"{me.get('gameName')}#{me.get('tagLine', '')}" != riot_id:
+                continue  # 그새 다른 계정으로 로그인함
+            if now.games == before.games + 1:
+                self.storage.save_rank(match_id, riot_id, queue_id, now)
+                write_index(self.storage)
+                log.info("랭크 저장: %s %s %s %dLP", match_id, now.tier, now.division, now.lp)
+            return
+        log.info("랭크 변화를 확인하지 못함: %s", match_id)
 
     def _save_draft(self, folder: Path, game_id: int | None) -> None:
         """방금 끝난 밴픽을 녹화 폴더에 남긴다. 실패해도 녹화는 계속한다."""
@@ -528,6 +553,7 @@ class GameWatcher(QObject):
             log.exception("녹화 정리 실패")
             self.storage.update_game(game_row, status="failed", note=str(e))
             self.error.emit(f"녹화 정리 실패: {e}")
+        write_index(self.storage)
         if self.on_game_processed:
             self.on_game_processed(game_row)
 

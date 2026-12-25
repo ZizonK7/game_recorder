@@ -81,7 +81,7 @@ CREATE TABLE IF NOT EXISTS games (
     folder        TEXT,
     video_path    TEXT,
     status        TEXT DEFAULT 'none',     -- recording | processing | ready | failed | none(녹화 없음)
-    api_status    TEXT DEFAULT 'pending',  -- pending | done | failed | no_key
+    api_status    TEXT DEFAULT 'pending',  -- pending | done | failed | no_key | missing(API 에 없는 경기)
     win           INTEGER,
     kills         INTEGER,
     deaths        INTEGER,
@@ -91,7 +91,32 @@ CREATE TABLE IF NOT EXISTS games (
 );
 """
 
+# 앱 화면에서 쓰지 않고 나중에 분석하려고 쌓는 자료 (docs/game-data.md)
+LOG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ranks (
+    match_id    TEXT PRIMARY KEY,  -- 이 경기가 끝난 뒤의 랭크
+    riot_id     TEXT,
+    queue_id    INTEGER,
+    tier        TEXT,
+    division    TEXT,
+    lp          INTEGER,
+    wins        INTEGER,
+    losses      INTEGER,
+    recorded_at TEXT
+);
+CREATE TABLE IF NOT EXISTS activity (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    at       TEXT NOT NULL,        -- 이 PC 의 시각
+    session  TEXT,                 -- 밴픽/게임 하나를 묶는 값 (시작 시각)
+    match_id TEXT,                 -- 녹화가 시작되면 앞의 밴픽 줄에도 채워진다. 닷지한 밴픽은 비어 있다
+    kind     TEXT NOT NULL,
+    data     TEXT NOT NULL         -- JSON
+);
+"""
+
 INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_activity_session ON activity(session);
+CREATE INDEX IF NOT EXISTS idx_activity_match ON activity(match_id);
 CREATE INDEX IF NOT EXISTS idx_games_started ON games(started_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_games_match_session ON games(match_id, session);
 """
@@ -150,6 +175,7 @@ class Storage:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
         self._migrate()
+        self._conn.executescript(LOG_SCHEMA)
         self._conn.executescript(INDEXES)
         self._conn.commit()
 
@@ -219,11 +245,41 @@ class Storage:
     def pending_api_games(self) -> list[GameRow]:
         with self._lock:
             rows = self._conn.execute(
+                # missing(Riot API 에 없는 경기)은 다시 요청하지 않는다
                 "SELECT * FROM games WHERE api_status IN ('pending','failed','no_key') AND match_id IS NOT NULL"
             ).fetchall()
         return [GameRow(**dict(r)) for r in rows]
 
+    # ------------------------------------------------------------------ ranks / activity
+    def save_rank(self, match_id: str, riot_id: str, queue_id: int, rank) -> None:
+        self._execute("INSERT OR REPLACE INTO ranks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      (match_id, riot_id, queue_id, rank.tier, rank.division, rank.lp, rank.wins, rank.losses,
+                       datetime.now().isoformat(timespec="seconds")))
+
+    def ranks(self) -> dict[str, dict]:
+        with self._lock:
+            return {r["match_id"]: dict(r) for r in self._conn.execute("SELECT * FROM ranks")}
+
+    def write_activity(self, ops: list[tuple]) -> None:
+        """("add", at, session, match_id, kind, data) / ("bind", session, match_id) 를 한 번에 쓴다."""
+        with self._lock, self._conn:
+            for op, *args in ops:
+                if op == "add":
+                    self._conn.execute("INSERT INTO activity (at, session, match_id, kind, data) "
+                                       "VALUES (?, ?, ?, ?, ?)", args)
+                else:
+                    self._conn.execute("UPDATE activity SET match_id = ?2 WHERE session = ?1", args)
+
+    def delete_match_logs(self, match_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM ranks WHERE match_id = ?", (match_id,))
+            self._conn.execute("DELETE FROM activity WHERE match_id = ?", (match_id,))
+
     # ------------------------------------------------------------------ raw json
+    def raw_file(self, sub: str, name: str) -> Path | None:
+        """원본 JSON 이 있는 위치. 내용은 확인하지 않는다 (목록을 만들 때 모든 파일을 읽지 않도록)."""
+        return next((p for d in (self.data_dir, *self.fallback_dirs) if (p := d / sub / name).exists()), None)
+
     def _raw_path(self, sub: str, name: str) -> Path:
         """원본 JSON 경로. 현재 위치를 먼저 보고, 없거나 손상됐으면 아직 옮기지 못한 예전 위치를 본다."""
         primary = self.data_dir / sub / name
