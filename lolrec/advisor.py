@@ -1,7 +1,8 @@
 """밴픽 추천: 내가 자주 하는 챔피언 / 승률 모델의 픽, 그리고 조합 요약.
 
   * 내 선호: 저장된 내 경기(Match-v5 원본)에서 그 포지션으로 많이 한 순. 전적은 센 그대로 보여준다
-  * 모델 픽: 승률 모델(draft_model)이 지금 조합에서 높게 보는 순. 모델 파일이 없으면 나오지 않는다
+  * 모델 픽: 승률 모델(draft_model)이 지금 조합에서 높게 보는 순. 모델 파일이 없으면 나오지 않는다.
+    3판 계수 파일이면 왜 그렇게 보는지(맞상대, 아군 궁합, 조합 규칙 등 갈래별 몫)도 함께 낸다
 
 한 판의 승패를 맞힐 만큼 정확하지 않으므로 여러 후보를 근거와 함께 보여준다 (무엇을 고를지는 사용자가 정한다).
 """
@@ -48,11 +49,25 @@ class Tally:
         return self.wins / self.games if self.games else 0.0
 
 
+MIN_REASON = 0.3  # 승률을 이만큼(%p)은 움직이는 근거만 남긴다
+MAX_REASONS = 3
+
+
+@dataclass(frozen=True)
+class Reason:
+    """모델이 이 챔피언을 그렇게 본 까닭 하나."""
+    kind: str        # base 챔피언 자체 / shape 조합 규칙 / lane 맞상대 / cross 다른 라인 상대 / ally 아군 궁합
+    champion: int    # 관련된 상대나 아군 챔피언 (base, shape 는 0)
+    points: float    # 예상 승률에 더하는 정도 (%p, 어림값)
+
+
 @dataclass
 class Suggestion:
     champion: int
     record: Tally                   # 이 챔피언으로 한 내 전적
     model: float | None = None      # 모델이 예상한 우리 팀 승률 (모델이 없으면 None)
+    why: tuple[Reason, ...] = ()    # 크게 움직인 순 (3판 모델일 때만)
+    games: int = 0                  # 모델의 기준 티어에서 이 챔피언이 그 포지션으로 나온 판수 (모르면 0)
 
 
 @dataclass
@@ -162,6 +177,7 @@ class Advisor:
         allies = [s.champion for s in mates]
         enemies = [s.champion for s in draft.theirs if s.champion > 0]
         team = their_team = {}
+        side = 0 if me.cell < 0 else 1 if me.cell < 5 else -1  # 블루 1 / 레드 -1 / 모름 0
         if model:
             placed = {POSITION_FROM_LCU[s.position]: s.champion for s in mates
                       if POSITION_FROM_LCU.get(s.position, pos) != pos}
@@ -170,8 +186,13 @@ class Advisor:
             their_team = model.assign(enemies)
 
         def suggestion(c: int) -> Suggestion:
-            return Suggestion(c, st.mine.get(c, Tally()),
-                              model.win_rate({**team, pos: c}, their_team) if model else None)
+            if not model:
+                return Suggestion(c, st.mine.get(c, Tally()))
+            mine = {**team, pos: c}
+            p = model.win_rate(mine, their_team, side)
+            why = [Reason(kind, champ, 100 * p * (1 - p) * z) for kind, champ, z in model.explain(mine, their_team, pos)]
+            why = sorted((r for r in why if abs(r.points) >= MIN_REASON), key=lambda r: -abs(r.points))[:MAX_REASONS]
+            return Suggestion(c, st.mine.get(c, Tally()), p, tuple(why), model.sample(pos, c))
 
         advice = Advice(st.games)
         if me.champion > 0:
@@ -185,8 +206,8 @@ class Advisor:
 
             advice.favorites = [suggestion(c) for c in free(st.favorites(pos))[:count]]
             if model:
-                picks = [suggestion(c) for c in free(model.candidates(pos))]
-                advice.model_picks = sorted(picks, key=lambda s: -s.model)[:count]
+                rated = sorted(free(model.candidates(pos)), key=lambda c: -model.win_rate({**team, pos: c}, their_team, side))
+                advice.model_picks = [suggestion(c) for c in rated[:count]]  # 근거는 보여줄 것만 계산한다
         return advice
 
 

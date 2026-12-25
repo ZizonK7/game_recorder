@@ -85,8 +85,11 @@ class ActivityLog:
 def _card(s: Suggestion | None) -> dict | None:
     if s is None:
         return None
-    return {"champion": s.champion, "wins": s.record.wins, "games": s.record.games,
+    card = {"champion": s.champion, "wins": s.record.wins, "games": s.record.games,
             "model": None if s.model is None else round(s.model, 4)}
+    if s.why:
+        card["why"] = [[r.kind, r.champion, round(r.points, 2)] for r in s.why]
+    return card
 
 
 def _rank(cards: list[dict], champ: int) -> int | None:

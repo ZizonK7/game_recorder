@@ -92,8 +92,9 @@ class DraftView(BuildCards):
     def text(self) -> str:
         if self.draft is None:
             return ""
+        names = self.items.name if self.items else None
         return draft_text(self.draft, self.catalog, self.advice, self.advisor.model if self.advisor else None,
-                          self.live, self.time_left(), self.title)
+                          self.live, self.time_left(), self.title, self.build, names)
 
     def copy_text(self) -> None:
         if self.draft is None:
@@ -271,11 +272,16 @@ class DraftView(BuildCards):
         elif builds:
             w, y = 344 * u, r.top() + 56 * u
             self._paint_popular(p, r.left() + 18 * u, y, w, self.build, u)
-            self._paint_shifts(p, r.right() - 18 * u - w, y, w, self.build, u)
+            if self.build.choices:  # 승률 카드가 있으면 "더 고르는 것"은 그 아래 남는 자리만큼만
+                y += self._paint_choices(p, r.right() - 18 * u - w, y, w, self.build, u) + 10 * u
+                self._paint_shifts(p, r.right() - 18 * u - w, y, w, self.build, u, None, r.bottom() - 16 * u - y)
+            else:
+                self._paint_shifts(p, r.right() - 18 * u - w, y, w, self.build, u)
         bottom = r.bottom() - 16 * u
         if current and not options:
-            self._text(p, QRectF(r.left(), r.bottom() - 26 * u, r.width(), 20 * u), " · ".join(self._basis()), 12 * u,
-                       MUTED)
+            why = ("Why: " + ", ".join(self._reason(x) for x in current.why),) if current.why else ()
+            self._text(p, QRectF(r.left(), r.bottom() - 26 * u, r.width(), 20 * u), " · ".join((*why, *self._basis())),
+                       12 * u, MUTED)
             bottom = r.bottom() - 32 * u
         self._paint_bar(p, r, bottom, s, team, current, u)  # 내 챔피언이면 전적과 모델 승률을 항상 보여준다
 
@@ -440,9 +446,26 @@ class DraftView(BuildCards):
             self._text(p, line2, f"{t.rate:.0%}", 13 * u, QColor("#8ab8f5") if t.rate >= 0.5 else MUTED, RIGHT)
         self._text(p, line2, note, 13 * u, QColor("#a4acbe"), LEFT)
         fit = self._fit(s.champion)
+        used = self._width(note, 13 * u) + 8 * u if note else 0.0
         if fit:
-            skip = self._width(note, 13 * u) + 8 * u if note else 0.0
-            self._text(p, line2.adjusted(skip, 0, 0 if by_model else -40 * u, 0), fit, 13 * u, WARN, LEFT)
+            self._text(p, line2.adjusted(used, 0, 0 if by_model else -40 * u, 0), fit, 13 * u, WARN, LEFT)
+            used += self._width(fit, 13 * u) + 8 * u
+        if by_model:  # 모델이 그렇게 본 까닭: 들어가는 만큼, 크게 움직인 것부터 오른쪽에
+            right = line2.right()
+            for reason in s.why[:2]:
+                text = self._reason(reason)
+                width = self._width(text, 12 * u)
+                if right - width < line2.left() + used + 6 * u:
+                    break
+                tone = QColor("#8fd3a8") if reason.points > 0 else QColor("#e0958c")
+                self._text(p, QRectF(right - width, line2.top(), width, line2.height()), text, 12 * u, tone, RIGHT)
+                right -= width + 10 * u
+
+    def _reason(self, reason) -> str:
+        """근거 한 조각: "VS 징크스 +1.2" (승률 %p 어림값)."""
+        head = {"base": "BASE", "shape": "COMP", "ally": "WITH"}.get(reason.kind, "VS")
+        who = f" {self.name(reason.champion)}" if reason.champion else ""
+        return f"{head}{who} {reason.points:+.1f}"
 
     # ---- 가운데 띠
     def _paint_header(self, p: QPainter, r: QRectF, center_w: float, u: float) -> None:

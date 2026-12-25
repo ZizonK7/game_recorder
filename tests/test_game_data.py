@@ -165,6 +165,91 @@ def test_builds(tmp_path):
     assert book.build(_draft()).popular_note == PREPARING
 
 
+def advice_data(champ=51) -> dict:
+    """정석과 견준 승률 자료: 원딜 한 챔피언. 상대 챔피언 41, 11, 21 은 물리 피해, 31 은 탱커."""
+    def opt(id_, tag, n=500, share=0.3, **kw):
+        return {"id": id_, "n": n, "share": share, "tag": tag, **kw}
+
+    cell = {"games": 900,
+            "rune": {"all": [opt(8008, "ref", share=0.8)]},
+            "boots": {"all": [opt(3006, "ref"), opt(3047, "similar", gain=-0.2, lo=-1.0, hi=0.6)],
+                      "vs_ad": [opt(3047, "lean", gain=0.9, lo=-0.2, hi=2.0), opt(3006, "ref")]},
+            "first": {"all": [opt(6672, "ref"), opt(3031, "similar", gain=0.1, lo=-1.0, hi=1.2),
+                              opt(3032, "worse", gain=-1.5, lo=-2.6, hi=-0.4)]},
+            "second": {"6672": {"all": [opt(3085, "ref")], "vs_tanks": [opt(3036, "better", gain=1.4, lo=0.2, hi=2.6),
+                                                                        opt(3085, "ref")]},
+                       "3031": {"all": [opt(3094, "ref")]}},
+            "pages": {"8008": [8008, 8009, 9103, 8017, 8321, 8313, 5005, 5008, 5011]}}
+    ad = [1, 0, 0.0, 0.25, 1.0, [0.2, 0.2, 0.2, 0.2, 0.2]]
+    traits = {"41": [0, 0, 0.0, 0.25, 1.0, [0.0, 0.0, 0.0, 1.0, 0.0]], "11": ad, "21": ad,
+              "31": [1, 1, 1.0, 0.15, 2.0, [0.5, 0.5, 0.0, 0.0, 0.0]], "32": [1, 1, 1.0, 0.15, 2.0, [0.5, 0.5, 0.0, 0.0, 0.0]]}
+    return {"source": "Master+ 16.19-16.23", "games": 60000, "mean": [0.5, 0.2, 0.8], "traits": traits,
+            "champions": {str(champ): {"BOTTOM": cell}}}
+
+
+def test_build_choices_follow_the_enemy_team(tmp_path):
+    from lolrec.builds import Choice, Option, situation
+
+    book = BuildBook(None)
+    book.data = {"format": 1, "champions": {}, "advice": advice_data()}
+    b = book.build(_draft(enemies=()))
+    by = {c.slot: c for c in b.choices if c.slot != "second"}
+    assert b.has_data and b.popular_note == NO_CHAMPION and b.choice_source == "Master+ 16.19-16.23, 900 games"
+    assert [o.id for o in by["boots"].options] == [3006, 3047] and by["boots"].context == ""
+    assert by["rune"].options[0].tag == "ref" and b.rune_pages[8008][1] == 8009
+    assert {3006, 3047, 6672, 3085, 3094} <= b.item_ids() and 8008 in b.perk_ids() and 8008 not in b.item_ids()
+    # 둘째 아이템은 첫 아이템 하나에 딸린 것만: 게임 전에는 목록 맨 위, 게임 중에는 내가 산 것. 룬/시작은 게임 중에 뺀다
+    assert [(c.slot, c.after) for c in b.shown_choices()] == [("rune", 0), ("boots", 0), ("first", 0), ("second", 6672)]
+    assert [(c.slot, c.after) for c in b.shown_choices({3031})] == [("boots", 0), ("first", 0), ("second", 3031)]
+    assert [(c.slot, c.after) for c in b.shown_choices({1055})][-1] == ("second", 6672)
+
+    assert book.build(_draft(enemies=(41, 11))).choices[1].context == ""  # 상대가 셋은 보여야 조합에 맞춘다
+    b = book.build(_draft(enemies=(41, 11, 21)))
+    boots = next(c for c in b.choices if c.slot == "boots")
+    assert boots.context == "vs_ad" and [(o.id, o.tag, o.gain) for o in boots.options] == [(3047, "lean", 0.9), (3006, "ref", 0.0)]
+    second = book.build(_draft(enemies=(31, 32))).shown_choices()[-1]
+    assert second.context == "vs_tanks" and second.options[0].id == 3036  # 탱커 수는 보이는 것만으로도
+    assert situation(advice_data(), "BOTTOM", [41]) == {"vs_laner_ranged"} and situation(advice_data(), "TOP", [41]) == set()
+    assert "vs_ap_cc" in situation(advice_data(), "BOTTOM", [31, 32, 41, 11])  # 군중 제어 합 6.8
+    assert book.build(_draft(position="")).choices and not book.build(_draft(position="top")).choices
+
+    opts = [Option(i, 500, 0.3, t) for i, t in ((1, "better"), (2, "lean"), (3, "ref"), (4, "similar"))]
+    assert [o.id for o in Choice("first", tuple(opts)).shown()] == [1, 3]  # 맨 위의 것과 정석
+    assert [o.id for o in Choice("first", tuple(opts[2:])).shown()] == [3, 4]
+
+    book.data["advice"]["champions"]["51"]["BOTTOM"]["first"] = {"all": [{"id": "x"}]}
+    assert book.build(_draft()).choices == []  # 잘못된 자료는 통째로 버린다
+    book.data["advice"] = "x"
+    assert book.build(_draft()).choices == []
+
+
+def test_build_cards_fit_with_choices(qapp, tmp_path):
+    from lolrec.live_game import LiveGame
+    from lolrec.ui.build_cards import BuildPanel, signed
+
+    row = {"games": 812, "runes": [{"perks": [8008, 9111], "share": 0.4}],
+           "items": [{"start": [1055], "core": [6672, 3006], "share": 0.3}] * 3}
+    shifts = {str(i): {"base": 0.1, "enemy": {"41": 1.0 + i / 10000}} for i in (3036, 3026, 3033, 3072)}
+    book = BuildBook(None)
+    book.data = {"format": 1, "champions": {"51": {"BOTTOM": row}}, "advice": advice_data(),
+                 "model": {"51": {"BOTTOM": {"items": shifts}}}}
+    build = book.build(_draft(enemies=(41, 11, 21)))
+    assert len(build.item_shifts) == 4 and build.choices
+    panel = BuildPanel(ChampionCatalog(tmp_path / "c"), ItemCatalog(tmp_path / "i"))
+    panel.resize(344, 720)
+    panel.reset(build)
+    seen = []
+    paint = panel._paint_shift
+    panel._paint_shift = lambda p, r, kind, s, u, owned: (seen.append((s.id, r.bottom())), paint(p, r, kind, s, u, owned))
+    panel.set_game(LiveGame(items=[1055], purchases=[Purchase(1055, 5.0)]))
+    assert not panel.grab().isNull()
+    assert [i for i, _ in seen] == [3072] and seen[0][1] < 720 - 100  # 남는 자리만큼(한 줄), 가장 많이 늘어난 것부터
+    seen.clear()
+    panel.set_build(book.build(_draft(champ=1)))  # 승률 자료가 없는 챔피언은 예전 그대로
+    panel.grab()
+    assert seen == [] and signed(-0.04) == "+0.0" and signed(-1.25) in ("-1.2", "-1.3")
+
+
 def test_item_types():
     assert item_type({"from": [1], "to": []}) == DONE
     assert item_type({"from": [1001], "to": [3172], "categories": ["Boots"]}) == DONE
