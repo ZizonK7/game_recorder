@@ -78,9 +78,10 @@ def _shifts(table: dict, allies: list[int], enemies: list[int], count: int) -> l
     for key, row in table.items():
         usual = min(max(float(row["base"]), 1e-4), 1 - 1e-4)
         score = math.log(usual / (1 - usual))
-        for champs, side in ((allies, "ally"), (enemies, "enemy")):
+        for champs, side, size in ((allies, "ally", 4), (enemies, "enemy", 5)):
             weights = row.get(side) or {}
             score += sum(float(weights.get(str(c), 0.0)) for c in champs)
+            score -= float(row.get(side + "_mean", 0.0)) * len(champs) / size  # 평소에 만나는 조합의 몫
         here = 1 / (1 + math.exp(-min(max(score, -30.0), 30.0)))
         if here - usual >= MIN_SHIFT:
             out.append(Shift(int(key), usual, here))

@@ -152,6 +152,10 @@ def test_builds(tmp_path):
     shift, = book.build(_draft()).item_shifts  # 평소와 같은 것은 빼고
     assert shift.id == 3036 and shift.usual == 0.12 and 0.26 < shift.here < 0.28
     assert not book.build(_draft(enemies=())).item_shifts
+    row36 = data["model"]["51"]["BOTTOM"]["items"]["3036"]
+    row36["enemy_mean"] = 5.0  # 상대 다섯이면 5, 하나만 보이면 1 을 뺀다
+    assert not book.build(_draft()).item_shifts
+    del row36["enemy_mean"]
 
     data["champions"]["51"]["BOTTOM"]["runes"] = [{"perks": "x"}]
     assert not book.build(_draft()).has_data  # 잘못된 자료로 화면이 멈추지 않는다
@@ -228,3 +232,17 @@ def test_parse_session_records_who_banned():
                        "actions": [[{"actorCellId": 0, "type": "ban", "championId": 51, "completed": True},
                                     {"actorCellId": 5, "type": "ban", "championId": 22, "completed": False}]]})
     assert d.me.ban == 51 and d.theirs[0].ban == 0  # 상대 밴은 공개되기 전에는 남기지 않는다
+
+
+def test_item_panel_shows_parts_only_while_playing(qapp, tmp_path):
+    from lolrec.live_game import LiveGame
+    from lolrec.ui.build_cards import BuildPanel
+
+    items = ItemCatalog(tmp_path / "i")
+    items.info["item"] = {i: {"name": str(i), "icon": "", "type": t} for i, t in
+                          ((1, START), (2, PART), (3, PART), (4, DONE), (5, USED))}
+    panel = BuildPanel(ChampionCatalog(tmp_path / "c"), items)
+    panel.set_game(LiveGame(items=[1, 3, 4, 5], purchases=[Purchase(i, float(i)) for i in (1, 2, 5, 4, 3)]))
+    assert [x.item for x in panel.bought()] == [1, 4, 3]  # 2 는 완성품에 들어가 없어졌다
+    panel.set_ended()
+    assert [x.item for x in panel.bought()] == [1, 4]

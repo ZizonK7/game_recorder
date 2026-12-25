@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 
 from ..builds import Build, ItemPath, Shift
 from ..draft import MINE
-from ..items import DONE, ITEM, PERK, START
+from ..items import DONE, ITEM, PART, PERK, START
 from ..live_game import LiveGame, Purchase
 from .canvas import BG, GOLD, LEFT, MUTED, RIGHT, TEAM_COLORS, Canvas
 
@@ -167,11 +167,14 @@ class BuildPanel(BuildCards):
         return {x.item for x in self.game.purchases} if self.game else set()
 
     def bought(self) -> list[Purchase]:
-        """보여줄 아이템: 완성품과 시작 아이템만, 처음 산 순서대로 (재료와 소모품은 기록에만 남긴다)."""
+        """보여줄 아이템: 시작 아이템과 완성품을 처음 산 순서대로, 게임 중에는 뒤에 지금 가진 재료도 (소모품은 뺀다)."""
         out: dict[int, Purchase] = {}
         for x in self.game.purchases if self.game else []:
             if self.items.type(x.item) in (DONE, START):
                 out.setdefault(x.item, x)
+        if self.game and not self.ended:
+            held = set(self.game.items)
+            out |= {x.item: x for x in self.game.purchases if x.item in held and self.items.type(x.item) == PART}
         return list(out.values())[-self.MAX_ITEMS:]
 
     def paintEvent(self, _e) -> None:
@@ -199,6 +202,7 @@ class BuildPanel(BuildCards):
         cell = (w - 16 * u) / self.PER_ROW
         for i, item in enumerate(items):
             left, top = x + 8 * u + cell * (i % self.PER_ROW), y + (HEAD + 2 + 62 * (i // self.PER_ROW)) * u
-            self._icon(p, QRectF(left + (cell - 38 * u) / 2, top, 38 * u, 38 * u), ITEM, item.item, u)
+            size = (28 if self.items.type(item.item) == PART else 38) * u  # 재료는 작게
+            self._icon(p, QRectF(left + (cell - size) / 2, top + 38 * u - size, size, size), ITEM, item.item, u)
             when = "–" if item.time is None else f"{int(item.time) // 60}:{int(item.time) % 60:02d}"
             self._text(p, QRectF(left, top + 39 * u, cell, 17 * u), when, 12 * u, MUTED)
