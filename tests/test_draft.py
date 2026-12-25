@@ -101,7 +101,7 @@ class FakeLcu:
         if path.endswith("/session"):
             return self.session
         if path == ChampionCatalog.SUMMARY:
-            return [{"id": -1, "name": "없음"}, {"id": 11, "name": "마스터 이"}]
+            return [{"id": -1, "name": "없음"}, {"id": 11, "name": "마스터 이", "alias": "MasterYi"}]
         return {"skins": [{"loadScreenPath": "/load.jpg", "splashPath": None}]}
 
     def get_bytes(self, path):
@@ -143,6 +143,7 @@ def test_catalog_downloads_once_and_works_offline(qapp, tmp_path, monkeypatch):
     w._tick()
     assert lcu.calls == ["/lol-champ-select/v1/session"]  # 이미 받은 것과 실패한 것은 다시 받지 않는다
     again = ChampionCatalog(tmp_path / "champions")
+    assert again.english(11) == "Master Yi" and again.english(5) == "#5"
     assert again.name(11) == "마스터 이" and again.name(5) == "#5"
     assert again.path("portrait", 11).exists() and not again.path("splash", 11).exists()
 
@@ -199,7 +200,7 @@ def test_pick_order_swap_is_noticed(qapp, tmp_path):
     v.set_draft(before, True)
     assert v.notice() == ""
     v.set_draft(after, True)
-    assert v.notice() == "픽 순서 변경 5 → 9번째" and not v.grab().isNull()
+    assert v.notice() == "PICK ORDER 5 → 9" and not v.grab().isNull()
     v.set_draft(after, True)
     assert v.notice()  # 다음 갱신에서도 잠시 남아 있다
 
@@ -212,7 +213,7 @@ def test_swap_that_moves_me_to_another_cell_is_noticed(qapp, tmp_path):
     moved = _with_future_picks(order, me=4, position="middle")
     assert moved.me.turn == 9 and moved.me.cell == 4
     v.set_draft(moved, True)
-    assert v.notice() == "픽 순서 변경 5 → 9번째"
+    assert v.notice() == "PICK ORDER 5 → 9"
 
 
 def test_position_and_champion_swaps_are_noticed(qapp, tmp_path):
@@ -220,7 +221,7 @@ def test_position_and_champion_swaps_are_noticed(qapp, tmp_path):
     v = DraftView(ChampionCatalog(tmp_path))
     v.set_draft(_with_future_picks(order), True)
     v.set_draft(_with_future_picks(order, position="top"), True)
-    assert v.notice() == "포지션 변경 미드 → 탑"
+    assert v.notice() == "ROLE MID → TOP"
     done = parse_session(make_session(picks=[(2, 11), (1, 12)]), 1_000_000)
     traded = make_session(picks=[(2, 11), (1, 12)])
     traded["myTeam"][2]["championId"], traded["myTeam"][1]["championId"] = 12, 11
@@ -228,7 +229,7 @@ def test_position_and_champion_swaps_are_noticed(qapp, tmp_path):
     v.set_draft(done, True)
     assert v.notice() == ""
     v.set_draft(parse_session(traded, 1_000_000), True)
-    assert v.notice() == "챔피언 교환 → #12"
+    assert v.notice() == "TRADED → #12"
 
 
 def test_pickable_champions_are_read_only_when_draft_moves(qapp, tmp_path, monkeypatch):
@@ -245,3 +246,10 @@ def test_pickable_champions_are_read_only_when_draft_moves(qapp, tmp_path, monke
     assert sum("pickable" in c for c in lcu.calls) == 2
     save_draft(tmp_path / "d.json", w.last)
     assert "pickable" not in (tmp_path / "d.json").read_text(encoding="utf-8")
+
+
+def test_english_names():
+    from lolrec.draft import english_name
+
+    assert [english_name(a) for a in ("Caitlyn", "LeeSin", "MonkeyKing", "Kaisa", "JarvanIV", "KSante")] == \
+        ["Caitlyn", "Lee Sin", "Wukong", "Kai'Sa", "Jarvan IV", "K'Sante"]

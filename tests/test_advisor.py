@@ -105,13 +105,6 @@ def test_broken_or_missing_model_file_is_ignored(tmp_path):
     assert not a.refresh()
 
 
-def test_current_champion_shows_notable_matchup():
-    a = _advisor(_games(1, 0, 8, enemy=70) + _games(1, 5, 4, enemy=71, start=100))
-    cur = a.advise(_draft(1, enemies=[71, 70])).current
-    champ, record = cur.versus
-    assert champ == 70 and (record.wins, record.games) == (0, 8)
-
-
 def test_past_game_does_not_use_its_own_result():
     a = _advisor(_games(1, 1, 0) + _games(2, 3, 3, start=100))
     assert a.advise(_draft(1, locked=True, game_id=1)).current.record.games == 0
@@ -188,7 +181,7 @@ def test_view_shows_advice(qapp, tmp_path, live, model):
         v.set_draft(d, live)
         assert v.advice is not None and not v.grab().isNull()
     v.set_draft(_draft(allies=[80, 81, 82]), live)
-    assert v._fit(1) == "+ 마법 피해" and v._fit(2) == ""
+    assert v._fit(1) == "+ AP" and v._fit(2) == ""
     assert v.draft.mine and MINE in v.draft.acting
 
 

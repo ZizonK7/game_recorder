@@ -21,8 +21,6 @@ from .storage import Storage
 log = logging.getLogger(__name__)
 
 POSITION_FROM_LCU = {"top": "TOP", "jungle": "JUNGLE", "middle": "MIDDLE", "bottom": "BOTTOM", "utility": "UTILITY"}
-MIN_REASON_GAMES = 3
-
 
 @dataclass(frozen=True)
 class Record:
@@ -54,8 +52,6 @@ class Suggestion:
     champion: int
     record: Tally                   # 이 챔피언으로 한 내 전적
     model: float | None = None      # 모델이 예상한 우리 팀 승률 (모델이 없으면 None)
-    versus: tuple[int, Tally] | None = None   # 상대 챔피언과의 전적 (저장된 경기의 10명 모두)
-    partner: tuple[int, Tally] | None = None  # 우리 팀 챔피언과의 전적
 
 
 @dataclass
@@ -85,30 +81,14 @@ class _Stats:
         self.games = len(records)
         self.mine: dict[int, Tally] = defaultdict(Tally)
         self.mine_at: dict[tuple[str, int], Tally] = defaultdict(Tally)
-        self.versus: dict[tuple[int, int], Tally] = defaultdict(Tally)
-        self.together: dict[tuple[int, int], Tally] = defaultdict(Tally)
         for r in records:
             self.mine[r.me].add(r.win)
             self.mine_at[r.position, r.me].add(r.win)
-            for team, other, win in ((r.mine, r.theirs, r.win), (r.theirs, r.mine, not r.win)):
-                for c in team:
-                    for e in other:
-                        self.versus[c, e].add(win)
-                    for a in team:
-                        if a != c:
-                            self.together[c, a].add(win)
 
     def favorites(self, position: str) -> list[int]:
         """그 포지션에서 많이 한 순 (같으면 많이 이긴 순)."""
         mine = [(t.games, t.wins, c) for (p, c), t in self.mine_at.items() if p == position]
         return [c for _, _, c in sorted(mine, reverse=True)]
-
-    @staticmethod
-    def notable(table: dict, champ: int, others: list[int]) -> tuple[int, Tally] | None:
-        """반반에서 가장 멀리 벗어난 전적 (몇 판 이상일 때만)."""
-        found = [(abs(t.wins - t.games / 2), o, t) for o in others
-                 if (t := table.get((champ, o))) and t.games >= MIN_REASON_GAMES]
-        return max(found, key=lambda f: f[0])[1:] if found else None
 
 
 class Advisor:
@@ -193,9 +173,7 @@ class Advisor:
 
         advice = Advice(st.games)
         if me.champion > 0:
-            cur = advice.current = suggestion(me.champion)
-            cur.versus = st.notable(st.versus, me.champion, enemies)
-            cur.partner = st.notable(st.together, me.champion, allies)
+            advice.current = suggestion(me.champion)
         if not me.locked:
             taken = {*allies, *enemies, *draft.my_bans, *draft.their_bans}
             pickable = set(draft.pickable)  # 비어 있으면 모름

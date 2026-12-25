@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field, fields
@@ -184,6 +185,19 @@ def load_draft(path: Path) -> Draft | None:
 
 # --------------------------------------------------------------------------- 챔피언 이름/그림
 
+# 클라이언트는 한국어 이름과 내부 이름(alias)만 준다. 내부 이름을 띄어 쓴 것과 다른 영어 이름들
+ENGLISH_NAMES = {
+    "Belveth": "Bel'Veth", "Chogath": "Cho'Gath", "DrMundo": "Dr. Mundo", "FiddleSticks": "Fiddlesticks",
+    "JarvanIV": "Jarvan IV", "KSante": "K'Sante", "Kaisa": "Kai'Sa", "Khazix": "Kha'Zix", "KogMaw": "Kog'Maw",
+    "Leblanc": "LeBlanc", "MonkeyKing": "Wukong", "Nunu": "Nunu & Willump", "RekSai": "Rek'Sai",
+    "Renata": "Renata Glasc", "Velkoz": "Vel'Koz",
+}
+
+
+def english_name(alias: str) -> str:
+    return ENGLISH_NAMES.get(alias) or re.sub(r"(?<=[a-z])(?=[A-Z])", " ", alias)
+
+
 class ChampionCatalog:
     """챔피언 이름과 그림. 롤 클라이언트가 가진 파일을 받아 저장해 두므로 클라이언트가 꺼져 있어도 보인다."""
 
@@ -196,10 +210,12 @@ class ChampionCatalog:
     def __init__(self, folder: Path):
         self.folder = folder
         self.names: dict[int, str] = {}
+        self.aliases: dict[int, str] = {}
         self._traits: dict[int, dict] = {}  # 피해 종류 / 단단함 / 군중 제어 (0~3)
         self._failed: set[tuple[str, int]] = set()
         self._names_fresh = False
-        for file, target, kind in (("names.json", self.names, str), ("traits.json", self._traits, dict)):
+        for file, target, kind in (("names.json", self.names, str), ("aliases.json", self.aliases, str),
+                                   ("traits.json", self._traits, dict)):
             try:
                 raw = json.loads((folder / file).read_text(encoding="utf-8"))
                 target.update({int(k): kind(v) for k, v in raw.items()})
@@ -210,6 +226,10 @@ class ChampionCatalog:
 
     def name(self, champ: int) -> str:
         return self.names.get(champ, "") or (f"#{champ}" if champ > 0 else "")
+
+    def english(self, champ: int) -> str:
+        alias = self.aliases.get(champ)
+        return english_name(alias) if alias else self.name(champ)
 
     def traits(self, champ: int) -> dict | None:
         return self._traits.get(champ)
@@ -273,9 +293,12 @@ class ChampionCatalog:
             return False
         names = {int(c["id"]): str(c["name"]) for c in data
                  if isinstance(c, dict) and c.get("name") and int(c.get("id") or 0) > 0}
-        if not names or names == self.names:
+        aliases = {int(c["id"]): str(c["alias"]) for c in data
+                   if isinstance(c, dict) and c.get("alias") and int(c.get("id") or 0) > 0}
+        if not names or (names, aliases) == (self.names, self.aliases):
             return False
-        self.names = names
+        self.names, self.aliases = names, aliases
+        self._write(self.folder / "aliases.json", json.dumps(aliases).encode("utf-8"))
         self._write(self.folder / "names.json", json.dumps(names, ensure_ascii=False).encode("utf-8"))
         return True
 

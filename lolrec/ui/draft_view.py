@@ -1,9 +1,8 @@
-"""대회 중계 느낌의 밴픽 화면 (보기 전용).
+"""대회 중계 느낌의 밴픽 화면 (보기 전용). 중계처럼 화면 글씨는 영어로 쓴다.
 
-  위    : 밴픽 진행 순서
-  가운데: 중계의 선수 카메라 자리 (_paint_stage). 지금 고르는 챔피언 그림 위에 양 팀 조합 요약과
-          두 갈래 챔피언 후보 (내가 자주 하는 챔피언 / 승률 모델)
-  아래  : 양 팀 밴 5개와 픽 5칸, 가운데에 남은 시간
+  가운데: 중계의 선수 카메라 자리 (_paint_stage). 지금 고르는 챔피언 그림 위에 양 팀 조합 요약,
+          두 갈래 챔피언 후보 (내가 자주 하는 챔피언 / 승률 모델), 고른 챔피언의 전적과 모델 승률
+  아래  : 양 팀 밴 5개와 픽 5칸, 가운데에 남은 시간. 이름은 초상화를 가리지 않게 그림 아래에 쓴다
 """
 
 from __future__ import annotations
@@ -17,8 +16,9 @@ from PySide6.QtWidgets import QWidget
 from ..advisor import Advice, Advisor, Suggestion, team_shape
 from ..draft import MINE, TEAM_SIZE, THEIRS, ChampionCatalog, Draft, Slot
 
-POSITIONS = {"top": "탑", "jungle": "정글", "middle": "미드", "bottom": "원딜", "utility": "서폿"}
-TEAM_NAMES = {MINE: "우리 팀", THEIRS: "상대 팀"}
+POSITIONS = {"top": "TOP", "jungle": "JUNGLE", "middle": "MID", "bottom": "BOT", "utility": "SUPPORT"}
+TEAM_NAMES = {MINE: "OUR TEAM", THEIRS: "ENEMY"}
+TIERS = {"플래티넘": "Platinum"}
 TEAM_COLORS = {MINE: QColor("#3987e5"), THEIRS: QColor("#e0453f")}
 GOLD = QColor("#e8c26a")
 RED = QColor("#d3231f")
@@ -82,13 +82,16 @@ class DraftView(QWidget):
             return
         text = ""
         if a.turn and b.turn and a.turn != b.turn:
-            text = f"픽 순서 변경 {a.turn} → {b.turn}번째"
+            text = f"PICK ORDER {a.turn} → {b.turn}"
         elif a.position != b.position and a.position and b.position:
-            text = f"포지션 변경 {POSITIONS.get(a.position, '')} → {POSITIONS.get(b.position, '')}"
+            text = f"ROLE {POSITIONS.get(a.position, '')} → {POSITIONS.get(b.position, '')}"
         elif a.locked and b.locked and a.champion != b.champion:
-            text = f"챔피언 교환 → {self.catalog.name(b.champion)}"
+            text = f"TRADED → {self.name(b.champion)}"
         if text:
             self._notice = (text, time.monotonic() + NOTICE_SEC)
+
+    def name(self, champ: int) -> str:
+        return self.catalog.english(champ)
 
     def notice(self) -> str:
         return self._notice[0] if time.monotonic() < self._notice[1] else ""
@@ -143,7 +146,7 @@ class DraftView(QWidget):
     def _text(self, p: QPainter, r: QRectF, text: str, px: float, color=Qt.white, flags=Qt.AlignCenter,
               weight=QFont.Bold) -> None:
         f = QFont(self.font())
-        f.setFamilies(["Malgun Gothic", *f.families()])
+        f.setFamilies(["Bahnschrift", "Malgun Gothic", *f.families()])
         f.setWeight(weight)
         f.setPixelSize(max(11, round(px)))
         p.setFont(f)
@@ -160,11 +163,10 @@ class DraftView(QWidget):
         if self.draft is None:
             self._text(p, QRectF(0, 0, w, h), self.empty_text, 22 * u, MUTED)
             return
-        top_h, strip_h = 60 * u, h * 0.29
-        stage = QRectF(0, top_h, w, h - top_h - strip_h)
+        strip_h = h * 0.31
+        stage = QRectF(0, 0, w, h - strip_h)
         strip = QRectF(0, h - strip_h, w, strip_h)
         self._paint_stage(p, stage, u)
-        self._paint_top(p, QRectF(0, 0, w, top_h), u)
         self._paint_bans(p, stage, u)
         center_w = w * 0.166
         slot_w = (w - center_w) / (2 * TEAM_SIZE)
@@ -175,36 +177,13 @@ class DraftView(QWidget):
         self._paint_center(p, QRectF((w - center_w) / 2, strip.top(), center_w, strip_h), u)
         self._paint_timer(p, strip, u)
 
-    def _paint_top(self, p: QPainter, r: QRectF, u: float) -> None:
-        """진행 순서: 밴은 회색에 빗금, 픽은 팀 색 밑줄."""
-        p.fillRect(r, QColor(0, 0, 0))
-        label_w = 190 * u
-        self._text(p, QRectF(r.left() + 14 * u, r.top(), label_w - 14 * u, r.height()),
-                   "● 밴픽 진행 중" if self.live else (self.title or "밴픽"), 16 * u,
-                   RED.lighter(130) if self.live else Qt.white, Qt.AlignLeft | Qt.AlignVCenter)
-        steps = self.draft.steps
-        if not steps:
-            return
-        avail = r.width() - label_w - 14 * u
-        size = min(36 * u, avail / len(steps) - 4 * u)
-        x = r.left() + label_w
-        prev = None
-        for st in steps:
-            if prev and prev != st["type"]:
-                x += min(14 * u, size * 0.4)  # 밴 단계와 픽 단계 사이
-            prev = st["type"]
-            box = QRectF(x, r.center().y() - size / 2 - 2 * u, size, size)
-            self._paint_icon(p, box, st["champion"], banned=st["type"] == "ban", u=u)
-            p.fillRect(QRectF(x, box.bottom() + 2 * u, size, 3 * u), TEAM_COLORS[st["team"]])
-            x += size + 4 * u
-
     def _paint_icon(self, p: QPainter, r: QRectF, champ: int, banned: bool, u: float) -> None:
         p.fillRect(r, QColor("#171a22"))
         if champ > 0:
             if banned:
                 p.setOpacity(0.6)
             if not self._draw_cover(p, r, "icon", champ):
-                self._text(p, r, self.catalog.name(champ), 11 * u)
+                self._text(p, r, self.name(champ), 11 * u)
             p.setOpacity(1.0)
         if banned and champ != 0:  # 밴 안 함(-1)도 빗금으로 표시
             p.setPen(QPen(QColor(255, 255, 255, 220), max(1.5, 2 * u)))
@@ -225,58 +204,69 @@ class DraftView(QWidget):
             if options:
                 self._paint_options(p, r, u)
             else:
-                self._text(p, r, "챔피언을 고르는 중입니다" if self.live else "", 24 * u, MUTED)
+                self._text(p, r, "WAITING FOR PICKS" if self.live else "", 24 * u, MUTED)
             self._paint_shapes(p, r, u)
             p.restore()
             return
         team, s = found
-        self._draw_cover(p, r, "splash", s.champion, top=0.25)
+        self._draw_cover(p, r, "splash", s.champion, top=0.2)
         shade = QLinearGradient(r.topLeft(), r.bottomLeft())
-        shade.setColorAt(0, QColor(0, 0, 0, 40))
-        shade.setColorAt(0.5, QColor(0, 0, 0, 0))
-        shade.setColorAt(1, QColor(0, 0, 0, 215))
+        shade.setColorAt(0.45, QColor(0, 0, 0, 0))
+        shade.setColorAt(1, QColor(0, 0, 0, 200))
         p.fillRect(r, shade)
-        who = "내 챔피언" if s.is_me else TEAM_NAMES[team]
-        state = "선택 중" if self.live and not s.locked else ""
         current = self.advice.current if self.advice else None
-        model = f"모델 {current.model:.1%}" if options and s.is_me and current and current.model is not None else ""
-        caption = " · ".join(x for x in (who, POSITIONS.get(s.position, ""), state, model) if x)
-        side = 280 * u  # 양쪽 밴 상자를 피한다
-        if options:  # 후보 카드가 아래를 쓰므로 이름은 위로
-            box = QRectF(r.left() + side, r.top() + 10 * u, r.width() - 2 * side, 104 * u)
-        else:
-            up = 150 * u if current else 118 * u
-            box = QRectF(r.left() + side, r.bottom() - up, r.width() - 2 * side, 104 * u)
-        self._text(p, QRectF(box.left(), box.top(), box.width(), 66 * u), self.catalog.name(s.champion), 50 * u,
-                   weight=QFont.Black)
-        self._text(p, QRectF(box.left(), box.top() + 68 * u, box.width(), 28 * u), caption, 19 * u,
-                   GOLD if s.is_me else TEAM_COLORS[team].lighter(140))
+        bottom = r.bottom() - 32 * u
         if options:
-            self._paint_options(p, r, u)
+            bottom = self._paint_options(p, r, u) - 8 * u
         elif current:
-            name = "" if s.is_me else f"내 {self.catalog.name(current.champion)} "
-            model = [f"모델 예상 승률 {current.model:.0%}"] if current.model is not None else []
-            line = name + "   ".join([*model, *self._reasons(current)])
-            self._text(p, QRectF(box.left() - 20 * u, box.bottom(), box.width() + 40 * u, 24 * u), line, 16 * u)
-            self._text(p, QRectF(box.left(), box.bottom() + 22 * u, box.width(), 18 * u), self._basis(), 12 * u, MUTED)
+            self._text(p, QRectF(r.left(), r.bottom() - 26 * u, r.width(), 20 * u), self._basis(), 12 * u, MUTED)
+        if current:  # 내가 챔피언을 띄우거나 확정하면 전적과 모델 승률을 항상 보여준다
+            self._paint_bar(p, r, bottom, self.draft.me, MINE, current, u)
+        else:
+            self._paint_bar(p, r, bottom, s, team, None, u)
         self._paint_shapes(p, r, u)
         p.restore()
+
+    def _paint_bar(self, p: QPainter, r: QRectF, bottom: float, s: Slot, team: str, info: Suggestion | None,
+                   u: float) -> None:
+        """챔피언 이름 띠. 내 챔피언이면 내 전적과 모델 승률을 나란히."""
+        w, h = 782 * u, 58 * u
+        box = QRectF(r.center().x() - w / 2, bottom - h, w, h)
+        p.setPen(QPen(GOLD, 2 * u) if s.is_me else Qt.NoPen)
+        p.setBrush(QColor(8, 10, 16, 225))
+        p.drawRoundedRect(box, 8 * u, 8 * u)
+        inner = box.adjusted(16 * u, 0, -16 * u, 0)
+        stats = []
+        if info:
+            t = info.record
+            stats.append(("MY RECORD", f"{t.wins}W {t.games - t.wins}L" if t.games else "NEW"))
+            if t.games:
+                stats.append(("MY WIN RATE", f"{t.rate:.0%}"))
+            if info.model is not None:
+                stats.append(("MODEL", f"{info.model:.1%}"))
+        cell = 122 * u
+        name_w = inner.width() - cell * len(stats)
+        who = "MY PICK" if s.is_me else TEAM_NAMES[team]
+        state = "" if s.locked or not self.live else "PICKING" if s.active else "PLANNED"
+        caption = " · ".join(x for x in (who, POSITIONS.get(s.position, ""), state) if x)
+        self._text(p, QRectF(inner.left(), box.top() + 5 * u, name_w, 30 * u), self.name(s.champion).upper(), 25 * u,
+                   flags=Qt.AlignLeft | Qt.AlignVCenter, weight=QFont.Black)
+        self._text(p, QRectF(inner.left(), box.top() + 34 * u, name_w, 18 * u), caption, 13 * u,
+                   GOLD if s.is_me else TEAM_COLORS[team].lighter(140), Qt.AlignLeft | Qt.AlignVCenter)
+        for i, (label, value) in enumerate(stats):
+            x = inner.right() - cell * (len(stats) - i)
+            self._text(p, QRectF(x, box.top() + 5 * u, cell, 30 * u), value, 24 * u,
+                       flags=Qt.AlignRight | Qt.AlignVCenter, weight=QFont.Black)
+            self._text(p, QRectF(x, box.top() + 34 * u, cell, 18 * u), label, 12 * u, MUTED,
+                       Qt.AlignRight | Qt.AlignVCenter)
 
     # ---- 추천 / 조합
     def _basis(self) -> str:
         m = self.advisor.model
         if m is None:
-            return f"저장된 내 경기 {self.advice.games}판 기준"
-        return (f"모델: {m.tier} {m.games:,}판({m.patches}) · 한 판을 맞히는 힘은 약하니 후보 비교용으로만 보세요")
-
-    def _reasons(self, s: Suggestion) -> list[str]:
-        t = s.record
-        out = [f"내 전적 {t.games}판 {t.rate:.0%}" if t.games else "내 전적 없음"]
-        for pair, text in ((s.versus, "상대 {}전"), (s.partner, "아군 {}와")):
-            if pair:
-                c, rec = pair
-                out.append(f"{text.format(self.catalog.name(c))} {rec.wins}승 {rec.games - rec.wins}패")
-        return out
+            return f"Based on my {self.advice.games} saved games"
+        return (f"Model: {TIERS.get(m.tier, m.tier)}, {m.games:,} games ({m.patches}) · "
+                "weak predictor, use it only to compare picks")
 
     def _fit(self, champ: int) -> str:
         """이 챔피언이 우리 조합에 채워 주는 것 (3명 이상 뽑혔을 때부터)."""
@@ -285,20 +275,20 @@ class DraftView(QWidget):
         if not t or shape.known < 3:
             return ""
         if shape.magic < 1 and t["damage"] == "magic":
-            return "+ 마법 피해"
+            return "+ AP"
         if shape.physical < 1 and t["damage"] == "physical":
-            return "+ 물리 피해"
+            return "+ AD"
         if not shape.tanks and t["durability"] >= 3:
-            return "+ 앞라인"
+            return "+ FRONTLINE"
         if not shape.control and t["control"] >= 3:
-            return "+ 군중 제어"
+            return "+ CC"
         return ""
 
-    def _paint_options(self, p: QPainter, r: QRectF, u: float) -> None:
-        """두 갈래 후보: 왼쪽은 내가 자주 하는 챔피언(내 전적), 오른쪽은 모델 픽(예상 승률)."""
+    def _paint_options(self, p: QPainter, r: QRectF, u: float) -> float:
+        """두 갈래 후보: 왼쪽은 내가 자주 하는 챔피언(내 전적), 오른쪽은 모델 픽(예상 승률). 맨 위 y 를 돌려준다."""
         a = self.advice
         pos = POSITIONS.get(self.draft.me.position, "")
-        columns = [(f"내가 자주 하는 {pos}", a.favorites, False), (f"모델 추천 {pos}", a.model_picks, True)]
+        columns = [(f"MY MOST PLAYED · {pos}", a.favorites, False), (f"MODEL PICKS · {pos}", a.model_picks, True)]
         columns = [c for c in columns if c[1]]
         w, gap, row_h, head = 384 * u, 14 * u, 62 * u, 36 * u
         x = r.center().x() - (len(columns) * w + (len(columns) - 1) * gap) / 2
@@ -310,13 +300,14 @@ class DraftView(QWidget):
             p.drawRoundedRect(QRectF(x, y, w, h), 8 * u, 8 * u)
             title_r = QRectF(x + 14 * u, y + 4 * u, w - 28 * u, head - 6 * u)
             self._text(p, title_r, title, 16 * u, GOLD, Qt.AlignLeft | Qt.AlignVCenter)
-            self._text(p, title_r, "모델 예상 승률" if by_model else "내 전적", 12 * u, MUTED,
+            self._text(p, title_r, "EXPECTED WIN RATE" if by_model else "MY RECORD", 12 * u, MUTED,
                        Qt.AlignRight | Qt.AlignVCenter)
             for i, s in enumerate(cards):
                 row = QRectF(x + 6 * u, y + head + i * row_h, w - 12 * u, row_h - 4 * u)
                 self._paint_option(p, row, s, by_model, u)
             x += w + gap
         self._text(p, QRectF(r.left(), r.bottom() - 26 * u, r.width(), 20 * u), self._basis(), 12 * u, MUTED)
+        return y
 
     def _paint_option(self, p: QPainter, r: QRectF, s: Suggestion, by_model: bool, u: float) -> None:
         chosen = self.advice.current is not None and s.champion == self.advice.current.champion
@@ -329,16 +320,16 @@ class DraftView(QWidget):
         left = r.left() + 66 * u
         big_w = 118 * u
         text_w = r.right() - big_w - 8 * u - left
-        self._text(p, QRectF(left, r.top() + 6 * u, text_w, 26 * u), self.catalog.name(s.champion), 18 * u,
+        self._text(p, QRectF(left, r.top() + 6 * u, text_w, 26 * u), self.name(s.champion), 18 * u,
                    flags=Qt.AlignLeft | Qt.AlignVCenter)
         t = s.record
         if by_model:
             big = f"{s.model:.1%}"
-            notes = [f"내 전적 {t.wins}승 {t.games - t.wins}패" if t.games else "해 본 적 없음"]
+            notes = [f"My record {t.wins}W {t.games - t.wins}L" if t.games else "Never played"]
         else:
-            big = f"{t.wins}승 {t.games - t.wins}패"
-            notes = [f"모델 {s.model:.1%}"] if s.model is not None else [f"승률 {t.rate:.0%}"]
-        notes += [x for x in ("고르는 중" if chosen else "", self._fit(s.champion)) if x]
+            big = f"{t.wins}W {t.games - t.wins}L"
+            notes = [f"Model {s.model:.1%}"] if s.model is not None else [f"Win rate {t.rate:.0%}"]
+        notes += [x for x in (self._fit(s.champion),) if x]
         self._text(p, QRectF(left, r.top() + 31 * u, text_w, 20 * u), " · ".join(notes), 13 * u,
                    QColor("#aeb4c3"), Qt.AlignLeft | Qt.AlignVCenter)
         self._text(p, QRectF(r.right() - big_w - 8 * u, r.top(), big_w, r.height()), big, (25 if by_model else 21) * u,
@@ -356,7 +347,7 @@ class DraftView(QWidget):
             p.setBrush(QColor(0, 0, 0, 170))
             p.drawRoundedRect(box, 8 * u, 8 * u)
             inner = box.adjusted(14 * u, 0, -14 * u, 0)
-            self._text(p, QRectF(inner.left(), box.top() + 8 * u, inner.width(), 22 * u), f"{TEAM_NAMES[team]} 조합",
+            self._text(p, QRectF(inner.left(), box.top() + 8 * u, inner.width(), 22 * u), f"{TEAM_NAMES[team]} COMP",
                        15 * u, TEAM_COLORS[team].lighter(140), Qt.AlignLeft | Qt.AlignVCenter)
             total = shape.physical + shape.magic
             bar = QRectF(inner.left(), box.top() + 36 * u, inner.width(), 8 * u)
@@ -364,14 +355,14 @@ class DraftView(QWidget):
             p.fillRect(bar, MAGIC)
             p.fillRect(QRectF(bar.left(), bar.top(), cut, bar.height()), PHYSICAL)
             row = QRectF(inner.left(), box.top() + 48 * u, inner.width(), 20 * u)
-            self._text(p, row, f"물리 {shape.physical / total:.0%}", 13 * u, PHYSICAL.lighter(120),
+            self._text(p, row, f"AD {shape.physical / total:.0%}", 13 * u, PHYSICAL.lighter(120),
                        Qt.AlignLeft | Qt.AlignVCenter)
-            self._text(p, row, f"마법 {shape.magic / total:.0%}", 13 * u, MAGIC.lighter(120),
+            self._text(p, row, f"AP {shape.magic / total:.0%}", 13 * u, MAGIC.lighter(120),
                        Qt.AlignRight | Qt.AlignVCenter)
-            for i, (label, n) in enumerate((("앞라인", shape.tanks), ("군중 제어", shape.control))):
+            for i, (label, n) in enumerate((("FRONTLINE", shape.tanks), ("HARD CC", shape.control))):
                 row = QRectF(inner.left(), box.top() + (76 + 24 * i) * u, inner.width(), 22 * u)
                 self._text(p, row, label, 14 * u, flags=Qt.AlignLeft | Qt.AlignVCenter)
-                self._text(p, row, f"{n}명" if n else "없음", 14 * u, Qt.white if n else MUTED,
+                self._text(p, row, str(n), 14 * u, Qt.white if n else MUTED,
                            Qt.AlignRight | Qt.AlignVCenter)
 
     def _paint_bans(self, p: QPainter, stage: QRectF, u: float) -> None:
@@ -385,57 +376,40 @@ class DraftView(QWidget):
         for team, bans, x in ((MINE, d.my_bans, stage.left()), (THEIRS, d.their_bans, stage.right() - w)):
             box = QRectF(x, stage.bottom() - h, w, h)
             p.fillRect(box, QColor(0, 0, 0, 235))
-            self._text(p, QRectF(x, box.top(), w, head), f"{TEAM_NAMES[team]} 밴", 15 * u)
+            self._text(p, QRectF(x, box.top(), w, head), f"{TEAM_NAMES[team]} BANS", 15 * u)
             for i in range(count):
                 r = QRectF(x + gap + i * (icon + gap), box.top() + head, icon, icon)
                 self._paint_icon(p, r, bans[i] if i < len(bans) else 0, banned=True, u=u)
 
     def _paint_slot(self, p: QPainter, r: QRectF, team: str, s: Slot, u: float) -> None:
+        """초상화 위에는 글씨를 쓰지 않는다. 이름과 포지션은 아래 칸에, 차례 번호는 빈 칸에만."""
         color = TEAM_COLORS[team]
-        g = QLinearGradient(r.topLeft(), r.bottomLeft())
+        art = r.adjusted(0, 5 * u, 0, -50 * u)
+        foot = QRectF(r.left(), art.bottom(), r.width(), r.bottom() - art.bottom())
+        g = QLinearGradient(art.topLeft(), art.bottomLeft())
         g.setColorAt(0, QColor("#1a1e29"))
         g.setColorAt(1, color.darker(420))
-        p.fillRect(r, g)
+        p.fillRect(art, g)
         if s.champion > 0:
-            p.setOpacity(1.0 if s.locked or not self.live else 0.45)
-            if not self._draw_cover(p, r, "portrait", s.champion, top=0.2):
-                self._draw_cover(p, r, "icon", s.champion)
+            p.setOpacity(1.0 if s.locked or not self.live else 0.55)
+            if not self._draw_cover(p, art, "portrait", s.champion, top=0.15):
+                self._draw_cover(p, art, "icon", s.champion)
             p.setOpacity(1.0)
-        shade = QLinearGradient(r.topLeft(), r.bottomLeft())
-        shade.setColorAt(0.35, QColor(0, 0, 0, 0))
-        shade.setColorAt(1, QColor(0, 0, 0, 230))
-        p.fillRect(r, shade)
-
-        pad = 8 * u
-        # 중계처럼 세로로 눕힌 이름 (왼쪽 아래에서 위로)
-        name = self.catalog.name(s.champion)
-        if name:
-            p.save()
-            p.translate(r.left() + pad, r.bottom() - pad)
-            p.rotate(-90)
-            self._text(p, QRectF(0, 0, r.height() - 44 * u, 28 * u), name, 21 * u,
-                       flags=Qt.AlignLeft | Qt.AlignVCenter, weight=QFont.Black)
-            p.restore()
-        pos = POSITIONS.get(s.position, "")
-        if pos:
-            self._text(p, QRectF(r.left() + pad, r.bottom() - 30 * u, r.width() - 2 * pad, 22 * u), pos, 16 * u,
-                       GOLD if s.is_me else QColor("#d7dae3"), Qt.AlignRight | Qt.AlignVCenter)
-        if s.order:
-            self._text(p, QRectF(r.left() + pad, r.top() + 10 * u, r.width() - 2 * pad, 18 * u), f"{s.order}픽",
-                       13 * u, QColor(255, 255, 255, 210), Qt.AlignLeft | Qt.AlignVCenter)
         elif self.live and s.turn:
-            self._text(p, QRectF(r.left() + pad, r.top() + 10 * u, r.width() - 2 * pad, 18 * u), f"{s.turn}번째",
-                       13 * u, GOLD if s.is_me else MUTED, Qt.AlignLeft | Qt.AlignVCenter)
-        if s.is_me:
-            tag = QRectF(r.right() - 34 * u, r.top() + 10 * u, 26 * u, 20 * u)
-            p.fillRect(tag, GOLD)
-            self._text(p, tag, "나", 13 * u, QColor("#1a1408"))
-        if self.live and s.active:
-            glow = QColor(RED if s.active == "ban" else GOLD)
-            self._text(p, QRectF(r.left(), r.center().y() - 14 * u, r.width(), 28 * u),
-                       "밴 중" if s.active == "ban" else "픽 중", 20 * u, glow.lighter(125), weight=QFont.Black)
+            self._text(p, art, str(s.turn), 40 * u, GOLD if s.is_me else QColor(255, 255, 255, 60), weight=QFont.Black)
+        p.fillRect(foot, QColor("#0b0d13"))
+        p.fillRect(QRectF(foot.left(), foot.top(), foot.width(), 3 * u), GOLD if s.is_me else color)
+        name = self.name(s.champion).upper()
+        px = 17 * u if len(name) <= 9 else 13 * u if len(name) <= 13 else 11 * u
+        self._text(p, QRectF(foot.left() + 3 * u, foot.top() + 5 * u, foot.width() - 6 * u, 24 * u), name, px,
+                   weight=QFont.Black)
+        action = {"ban": "BANNING", "pick": "PICKING"}.get(s.active, "") if self.live else ""
+        label = action or " · ".join(x for x in ("ME" if s.is_me else "", POSITIONS.get(s.position, "")) if x)
+        tone = RED.lighter(140) if s.active == "ban" and action else GOLD if action or s.is_me else MUTED
+        self._text(p, QRectF(foot.left(), foot.top() + 28 * u, foot.width(), 18 * u), label, 13 * u, tone)
+        if action:
             p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(glow, 3 * u))
+            p.setPen(QPen(RED if s.active == "ban" else GOLD, 3 * u))
             p.drawRect(r.adjusted(2 * u, 5 * u, -2 * u, -2 * u))
         p.fillRect(QRectF(r.right() - 1, r.top(), 1, r.height()), QColor(0, 0, 0))
 
@@ -452,11 +426,11 @@ class DraftView(QWidget):
         mid = QRectF(r.left(), r.top() + 62 * u, r.width(), 76 * u)
         if self.live:
             self._text(p, mid, str(int(self.time_left() + 0.99)) if d.time_total else "-", 60 * u, weight=QFont.Black)
-            state = {"ban": "밴 단계", "pick": "픽 단계"}.get(d.acting_type) or {
-                "PLANNING": "준비", "FINALIZATION": "마무리", "GAME_STARTING": "곧 시작"}.get(d.phase, "")
+            state = {"ban": "BAN PHASE", "pick": "PICK PHASE"}.get(d.acting_type) or {
+                "PLANNING": "PLANNING", "FINALIZATION": "FINALIZING", "GAME_STARTING": "STARTING"}.get(d.phase, "")
         else:
             self._text(p, mid, "VS", 46 * u, weight=QFont.Black)
-            state = "밴픽 완료"
+            state = self.title or "DRAFT COMPLETE"
         self._text(p, QRectF(r.left(), mid.bottom() + 6 * u, r.width(), 26 * u), state, 17 * u, MUTED)
         if self.live and self.notice():
             note = QRectF(r.left() + 8 * u, r.bottom() - 42 * u, r.width() - 16 * u, 30 * u)

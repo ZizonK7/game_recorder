@@ -316,7 +316,7 @@ class MainWindow(QMainWindow):
         if not self.draft_view.live:
             started = f"{g.started_dt:%m/%d %H:%M}" if g.started_dt else ""
             self.draft_view.set_draft(load_draft(folder / DRAFT_FILE) if folder else None,
-                                      title=f"{g.champion or '?'} · {started}".strip(" ·"),
+                                      title=started,
                                       empty_text="이 경기에는 저장된 밴픽이 없습니다")
         self.player.load(Path(video) if video else None, events_file, title)
         self.dashboard.show_gold_diff(g.match_id, g.puuid or "", g.riot_id or "")
