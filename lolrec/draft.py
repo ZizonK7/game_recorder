@@ -183,22 +183,28 @@ class ChampionCatalog:
     DETAIL = "/lol-game-data/assets/v1/champions/{}.json"
     ICON = "/lol-game-data/assets/v1/champion-icons/{}.png"
     KINDS = {"portrait": "loadScreenPath", "splash": "splashPath"}
+    EXTRA_PER_CALL = 5  # 후보 챔피언 자료는 조금씩 받아 밴픽 갱신이 늦어지지 않게 한다
 
     def __init__(self, folder: Path):
         self.folder = folder
         self.names: dict[int, str] = {}
+        self._traits: dict[int, dict] = {}  # 피해 종류 / 단단함 / 군중 제어 (0~3)
         self._failed: set[tuple[str, int]] = set()
         self._names_fresh = False
-        try:
-            raw = json.loads((folder / "names.json").read_text(encoding="utf-8"))
-            self.names = {int(k): str(v) for k, v in raw.items()}
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, AttributeError):
-            log.warning("챔피언 이름 파일을 읽지 못함", exc_info=True)
+        for file, target, kind in (("names.json", self.names, str), ("traits.json", self._traits, dict)):
+            try:
+                raw = json.loads((folder / file).read_text(encoding="utf-8"))
+                target.update({int(k): kind(v) for k, v in raw.items()})
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, AttributeError, TypeError):
+                log.warning("챔피언 자료를 읽지 못함: %s", file, exc_info=True)
 
     def name(self, champ: int) -> str:
         return self.names.get(champ, "") or (f"#{champ}" if champ > 0 else "")
+
+    def traits(self, champ: int) -> dict | None:
+        return self._traits.get(champ)
 
     def path(self, kind: str, champ: int) -> Path:
         return self.folder / f"{champ}_{kind}.{'png' if kind == 'icon' else 'jpg'}"
@@ -208,21 +214,47 @@ class ChampionCatalog:
         self._names_fresh = False
         self._failed.clear()
 
-    def ensure(self, lcu: LcuClient, icons: set[int], arts: set[int]) -> bool:
-        """없는 이름/그림을 클라이언트에서 받는다. 새로 받은 것이 있으면 True."""
+    def ensure(self, lcu: LcuClient, icons: set[int], arts: set[int], extra: list[int] = ()) -> bool:
+        """없는 이름/그림을 클라이언트에서 받는다. 새로 받은 것이 있으면 True.
+
+        icons: 아이콘만, arts: 큰 그림과 특성까지, extra: 아이콘과 특성 (급하지 않으므로 나눠서)."""
         got = self._load_names(lcu)
         for c in icons | arts:
             got |= self._fetch(lcu, "icon", c, self.ICON.format(c))
         for c in arts:
             todo = [k for k in self.KINDS if (k, c) not in self._failed and not self.path(k, c).exists()]
-            if not todo:
+            if not todo and not self._need_traits(c):
                 continue
             detail = lcu.get(self.DETAIL.format(c))
+            got |= self._keep_traits(c, detail)
             skins = detail.get("skins") if isinstance(detail, dict) else None
             base = skins[0] if skins else {}
             for k in todo:
                 got |= self._fetch(lcu, k, c, base.get(self.KINDS[k]))
+        waiting = [c for c in extra if self._need_traits(c)
+                   or (("icon", c) not in self._failed and not self.path("icon", c).exists())]
+        for c in waiting[:self.EXTRA_PER_CALL]:
+            got |= self._fetch(lcu, "icon", c, self.ICON.format(c))
+            if self._need_traits(c):
+                got |= self._keep_traits(c, lcu.get(self.DETAIL.format(c)))
         return got
+
+    def _need_traits(self, champ: int) -> bool:
+        return champ not in self._traits and ("traits", champ) not in self._failed
+
+    def _keep_traits(self, champ: int, detail) -> bool:
+        if not self._need_traits(champ):
+            return False
+        try:
+            play = detail["playstyleInfo"]
+            self._traits[champ] = {
+                "damage": str(detail["tacticalInfo"]["damageType"]).removeprefix("k").lower(),
+                "durability": int(play["durability"]), "control": int(play["crowdControl"])}
+        except (KeyError, TypeError, ValueError):
+            self._failed.add(("traits", champ))
+            return False
+        self._write(self.folder / "traits.json", json.dumps(self._traits).encode("utf-8"))
+        return True
 
     def _load_names(self, lcu: LcuClient) -> bool:
         if self._names_fresh:
@@ -271,9 +303,10 @@ class DraftWatcher(QObject):
     # 밴픽이 끝난 뒤에도 그 밴픽이 "지금 게임의 것"인 상태
     GAME_PHASES = {"GameStart", "InProgress", "Reconnect"}
 
-    def __init__(self, catalog: ChampionCatalog):
+    def __init__(self, catalog: ChampionCatalog, advisor=None):
         super().__init__()
         self.catalog = catalog
+        self.advisor = advisor  # advisor.Advisor (없으면 추천 없이 밴픽만)
         self.last: Draft | None = None
         self._live = False
         self._lcu: LcuClient | None = None
@@ -296,7 +329,15 @@ class DraftWatcher(QObject):
             return None
         return d
 
+    def _refresh_advisor(self) -> None:
+        try:
+            if self.advisor is not None and self.advisor.refresh():
+                self.assets_changed.emit()
+        except Exception:
+            log.exception("경기 기록 분석 실패")
+
     def _run(self) -> None:
+        self._refresh_advisor()
         while not self._stop.is_set():
             try:
                 delay = self._tick()
@@ -322,9 +363,11 @@ class DraftWatcher(QObject):
                 if not self._live:
                     self._live = True
                     self.catalog.new_session()
+                    self._refresh_advisor()  # 지난번 밴픽 뒤에 끝난 경기까지
                 d = self.last = parse_session(session)
                 self.updated.emit(d)
-                if self.catalog.ensure(self._lcu, d.champions(), set(d.picks())):
+                pool = self.advisor.pool(d.me.position) if self.advisor and d.me else []
+                if self.catalog.ensure(self._lcu, d.champions(), set(d.picks()), pool):
                     self.assets_changed.emit()
             return 0.5
         started = phase in self.GAME_PHASES

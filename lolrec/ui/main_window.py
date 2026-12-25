@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_DISPLAY_NAME, __version__
+from ..advisor import Advisor
 from ..analysis import queue_name
 from ..config import Settings, save_settings
 from ..draft import DRAFT_FILE, ChampionCatalog, DraftWatcher, load_draft
@@ -34,6 +35,7 @@ from ..watcher import (
 from . import theme
 from .dashboard import Dashboard
 from .draft_view import DraftView
+from .icon import make_icon
 from .overlay import InlineReplay, ReplayOverlay
 from .player import PlayerView
 from .settings_dialog import SettingsDialog
@@ -42,20 +44,6 @@ log = logging.getLogger(__name__)
 
 API_STATUS = {"done": "✔", "pending": "대기", "failed": "실패", "no_key": "키 없음"}
 VIDEO_STATUS = {"ready": "✔", "recording": "녹화 중", "processing": "정리 중", "failed": "실패", "none": "-"}
-
-
-def make_icon(recording: bool = False) -> QIcon:
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setBrush(QColor("#1f2a3a"))
-    p.setPen(Qt.NoPen)
-    p.drawRoundedRect(QRectF(2, 2, 60, 60), 14, 14)
-    p.setBrush(QColor("#e66767" if recording else "#3987e5"))
-    p.drawEllipse(QRectF(18, 18, 28, 28))
-    p.end()
-    return QIcon(pm)
 
 
 def screen_pixel_size(monitor_index: int) -> tuple[int, int]:
@@ -118,7 +106,8 @@ class MainWindow(QMainWindow):
         self.replay = InlineReplay(settings)
         self._pending_replay: tuple[str, float, float] | None = None  # 창이 안 보일 때 온 리플레이
         self.catalog = ChampionCatalog(app_data_dir() / "champions")
-        self.drafts = DraftWatcher(self.catalog)
+        self.advisor = Advisor(storage)  # 내 경기 기록으로 하는 챔피언 후보/예상 승률
+        self.drafts = DraftWatcher(self.catalog, self.advisor)
         self.watcher.draft_provider = self.drafts.draft_for
         self._tab_before_draft: int | None = None  # 밴픽이 시작되기 전에 보던 탭
 
@@ -178,7 +167,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(split, "녹화")
         self.tabs.addTab(self.dashboard, "대시보드")
-        self.draft_view = DraftView(self.catalog)
+        self.draft_view = DraftView(self.catalog, self.advisor)
         self.tabs.addTab(self.draft_view, "밴픽")
         self.tabs.currentChanged.connect(lambda i: self.dashboard.refresh() if i == 1 else None)
         self.setCentralWidget(self.tabs)
@@ -224,6 +213,13 @@ class MainWindow(QMainWindow):
         app.screenRemoved.connect(lambda _s: self._update_screen_size())
         for sc in QGuiApplication.screens():
             self._watch_screen(sc)
+
+        if settings.launch_on_startup and getattr(sys, "frozen", False):
+            # 다른 폴더의 예전 버전이 자동 실행에 등록되어 있으면 지금 실행한 버전으로 바로잡는다
+            try:
+                set_autostart(True)
+            except OSError:
+                log.exception("자동 실행 설정 실패")
 
         self.refresh_list()
         self.watcher.start()

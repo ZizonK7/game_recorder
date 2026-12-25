@@ -12,6 +12,7 @@
 | 이벤트 재생바 | 기본은 내 킬·데스만 마커로 표시. 어시스트, 멀티킬, 드래곤/바론/전령/유충, 포탑/억제기 등은 재생바 아래 체크박스로 켬. 클릭하면 5초 전부터 재생 |
 | 데스 리플레이 | 죽으면 죽기 8초 전 ~ 2초 후 장면을 **앱 창 안에서** 바로 재생 (두 번째 모니터에 앱을 띄워 두고 보는 용도). 설정에서 게임 위 작은 창으로 바꿀 수 있음. 재생바로 원하는 시점으로 이동·일시정지 가능 |
 | 밴픽 보기 | 챔피언 선택이 시작되면 밴픽 탭에 양 팀 밴·픽, 순서, 남은 시간을 대회 중계처럼 실시간 표시. 녹화한 경기에는 저장되어 나중에 다시 볼 수 있음. **보기 전용**이며 픽/밴을 대신 하지 않음 |
+| 챔피언 후보·예상 승률 | 밴픽 중에 저장된 내 경기 기록으로 내 포지션의 챔피언 후보 3개와 예상 승률, 상성 전적, 양 팀 조합(물리/마법 비율, 앞라인, 군중 제어)을 표시. 표본이 작아 **참고용**이며 과장하지 않도록 50% 쪽으로 보정함 |
 | 게임 소리만 녹음 | 롤 프로세스의 소리만 캡처. 디스코드·음악·마이크는 녹음되지 않음 |
 | 경기 데이터 | 게임 종료 후 Match-v5 경기 상세 + 타임라인을 자동 저장. 와드/아이템/레벨업 이벤트도 재생바에 추가 |
 | 대시보드 | 승률, KDA, CS/분, 분당 딜량·골드, 시야, 킬 관여율, 경기별 추세, 챔피언별 기록, 라인전 골드 차이 |
@@ -132,6 +133,7 @@ lolrec/
   main.py            앱 시작
   watcher.py         게임 감지 → 녹화 → 이벤트 수집 → 정리
   draft.py           밴픽 읽기 (LCU, 읽기 전용) · 챔피언 그림 저장
+  advisor.py         내 경기 기록으로 챔피언 후보/예상 승률 계산
   recorder/ffmpeg.py FFmpeg 녹화 (2초 조각 저장, 데스 리플레이 클립, 합치기)
   recorder/audio.py  게임 소리 캡처 헬퍼 실행
   riot/local.py      롤 클라이언트 로컬 API (LCU, Live Client Data)
@@ -151,6 +153,7 @@ packaging/                      PyInstaller / Inno Setup 설정
 pip install -r requirements-dev.txt
 python -m lolrec          # 실행
 pytest                    # 테스트
+python -m lolrec.ui.icon packaging/icon.ico   # 아이콘 그림(lolrec/ui/icon.py)을 바꿨을 때
 pyinstaller packaging/lolrec.spec   # exe 빌드 (vendor/ 에 ffmpeg.exe, ffprobe.exe, lol_audio_capture.exe 필요)
 ```
 
