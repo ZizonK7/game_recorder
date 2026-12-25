@@ -14,10 +14,11 @@ import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QToolButton, QWidget
 
 from ..advisor import Advice, Advisor, Suggestion, team_shape
 from ..draft import MINE, NO_BAN, TEAM_SIZE, THEIRS, ChampionCatalog, Draft, Slot
+from ..draft_text import draft_text
 
 POSITIONS = {"top": "TOP", "jungle": "JUNGLE", "middle": "MID", "bottom": "BOT", "utility": "SUPPORT"}
 TEAM_NAMES = {MINE: "OUR TEAM", THEIRS: "ENEMY"}
@@ -52,6 +53,17 @@ class DraftView(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(200)
         self._timer.timeout.connect(self.update)
+        self.copy_btn = QToolButton(self)
+        self.copy_btn.setText("COPY TEXT")
+        self.copy_btn.setToolTip("지금 밴픽 상황을 글로 복사합니다 (LLM 등에 붙여 넣기)")
+        self.copy_btn.setCursor(Qt.PointingHandCursor)
+        self.copy_btn.setFocusPolicy(Qt.NoFocus)
+        self.copy_btn.clicked.connect(self.copy_text)
+        self.copy_btn.hide()
+        self._copied = QTimer(self)
+        self._copied.setSingleShot(True)
+        self._copied.setInterval(1800)
+        self._copied.timeout.connect(lambda: self.copy_btn.setText("COPY TEXT"))
 
     # ------------------------------------------------------------------ public
     def set_draft(self, draft: Draft | None, live: bool = False, title: str = "", empty_text: str = "") -> None:
@@ -69,6 +81,7 @@ class DraftView(QWidget):
                 self._timer.start()
         else:
             self._timer.stop()
+        self.copy_btn.setVisible(draft is not None)
         self.update()
 
     def set_live(self, live: bool) -> None:
@@ -79,6 +92,30 @@ class DraftView(QWidget):
         self._scaled.clear()
         self._update_advice()
         self.update()
+
+    def text(self) -> str:
+        if self.draft is None:
+            return ""
+        return draft_text(self.draft, self.catalog, self.advice, self.advisor.model if self.advisor else None,
+                          self.live, self.time_left(), self.title)
+
+    def copy_text(self) -> None:
+        if self.draft is None:
+            return
+        QApplication.clipboard().setText(self.text())
+        self.copy_btn.setText("COPIED")
+        self._copied.start()
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        u = min(self.width() / BASE_W, self.height() / BASE_H)
+        w, h = max(76, round(104 * u)), max(20, round(30 * u))
+        self.copy_btn.setGeometry(self.width() - w - round(18 * u), max(4, round(14 * u)), w, h)
+        self.copy_btn.setStyleSheet(
+            "QToolButton { background: rgba(9, 11, 18, 225); color: #c5ccda; border: 1px solid #3a4152; padding: 0;"
+            f" border-radius: 4px; font-family: Bahnschrift, 'Malgun Gothic'; font-weight: 700;"
+            f" font-size: {max(11, round(13 * u))}px; }}"
+            "QToolButton:hover { background: #1b2230; color: white; }")
 
     def _detect_change(self, old: Draft, new: Draft) -> None:
         """픽 순서 교환, 포지션 교환, 챔피언 교환을 알아차리면 잠시 안내한다 (추천은 매번 새로 계산된다)."""

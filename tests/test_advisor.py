@@ -182,6 +182,9 @@ def test_view_shows_advice(qapp, tmp_path, live, model):
         assert v.advice is not None and not v.grab().isNull()
     v.set_draft(_draft(allies=[80, 81, 82]), live)
     assert v._fit(1) == "+ AP" and v._fit(2) == ""
+    text = v.text()  # 후보는 진행 중일 때만, 모델 설명은 모델 숫자가 있을 때만 붙는다
+    assert ("내가 자주 하는 챔피언 (원딜)" in text) == live and ("내 전적 5승 5패 (50%)" in text) == live
+    assert ("승률 모델이 높게 보는 챔피언" in text) == (live and model)
     assert v.draft.mine and MINE in v.draft.acting
 
 

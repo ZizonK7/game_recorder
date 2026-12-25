@@ -230,6 +230,35 @@ def test_no_ban_looks_different_from_a_ban_not_made_yet(qapp, tmp_path):
         assert shots[0] != shots[1]
 
 
+def test_situation_is_copied_as_text(qapp, tmp_path, monkeypatch):
+    cat = ChampionCatalog(tmp_path)
+    cat.names, cat.aliases = {11: "마스터 이", 12: "오공"}, {11: "MasterYi", 12: "MonkeyKing"}
+    v = DraftView(cat)
+    assert v.copy_btn.isHidden() and v.text() == ""
+    s = make_session(picks=[(0, 11)], hover=(2, 12))
+    s["actions"][0][1]["championId"] = 0
+    v.set_draft(parse_session(s, 1_000_000), True)
+    copied = []
+    monkeypatch.setattr("lolrec.ui.draft_view.QApplication", type("A", (), {
+        "clipboard": staticmethod(lambda: type("C", (), {"setText": staticmethod(copied.append)}))}))
+    v.copy_btn.click()
+    text = copied[0]
+    assert v.copy_btn.text() == "COPIED" and not v.copy_btn.isHidden()
+    assert "진행 중 · 픽 단계 · 지금 차례: 우리 팀 (나 포함) · 남은 시간 20초" in text
+    assert "- 탑: 마스터 이(Master Yi) (1번째 픽)" in text
+    assert "- 미드 · 나: 오공(Wukong) (고르는 중, 확정 아님), 2번째 픽 차례" in text
+    assert "- 밴: #100, 노밴, #102" in text and "나머지 5명: 아직 안 고름" in text
+    assert "숨겨진이름" not in text  # 소환사 이름은 넣지 않는다
+    v.set_draft(v.draft, False, "12/25 20:10")
+    assert "끝난 밴픽 · 12/25 20:10" in v.text() and "진행 중" not in v.text()
+
+
+def test_text_does_not_reveal_hidden_enemy_bans(qapp, tmp_path):
+    v = DraftView(ChampionCatalog(tmp_path))
+    v.set_draft(parse_session(make_session(ban_done=False), 1_000_000), True)
+    assert "#100" in v.text() and "#105" not in v.text() and "아직 공개 안 됨 5개" in v.text()
+
+
 def test_headline_tells_what_i_do_now(qapp, tmp_path):
     v = DraftView(ChampionCatalog(tmp_path))
     order = [0, 5, 6, 1, 2]
