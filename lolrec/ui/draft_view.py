@@ -1,0 +1,303 @@
+"""대회 중계 느낌의 밴픽 화면 (보기 전용).
+
+  위    : 밴픽 진행 순서
+  가운데: 지금 고르는(또는 마지막으로 고른) 챔피언을 크게. 중계의 선수 카메라 자리 (_paint_stage)
+  아래  : 양 팀 밴 5개와 픽 5칸, 가운데에 남은 시간
+"""
+
+from __future__ import annotations
+
+import time
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import QWidget
+
+from ..draft import MINE, TEAM_SIZE, THEIRS, ChampionCatalog, Draft, Slot
+
+POSITIONS = {"top": "탑", "jungle": "정글", "middle": "미드", "bottom": "원딜", "utility": "서폿"}
+TEAM_NAMES = {MINE: "우리 팀", THEIRS: "상대 팀"}
+TEAM_COLORS = {MINE: QColor("#3987e5"), THEIRS: QColor("#e0453f")}
+GOLD = QColor("#e8c26a")
+RED = QColor("#d3231f")
+BG = QColor("#07080c")
+MUTED = QColor("#8d93a3")
+BASE_W, BASE_H = 1340.0, 760.0
+
+
+class DraftView(QWidget):
+    def __init__(self, catalog: ChampionCatalog, parent=None):
+        super().__init__(parent)
+        self.catalog = catalog
+        self.draft: Draft | None = None
+        self.live = False
+        self.title = ""
+        self.empty_text = "밴픽이 시작되면 여기에 실시간으로 보입니다"
+        self._deadline = 0.0
+        self._images: dict[tuple[str, int], QPixmap] = {}
+        self._scaled: dict[tuple, QPixmap] = {}
+        self.setMinimumSize(480, 300)
+        self._timer = QTimer(self)
+        self._timer.setInterval(200)
+        self._timer.timeout.connect(self.update)
+
+    # ------------------------------------------------------------------ public
+    def set_draft(self, draft: Draft | None, live: bool = False, title: str = "", empty_text: str = "") -> None:
+        self.draft, self.live, self.title = draft, live, title
+        if empty_text:
+            self.empty_text = empty_text
+        if live and draft:
+            self._deadline = time.monotonic() + draft.time_left
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def set_live(self, live: bool) -> None:
+        self.set_draft(self.draft, live, self.title)
+
+    def reload_assets(self) -> None:
+        self._images.clear()
+        self._scaled.clear()
+        self.update()
+
+    def time_left(self) -> float:
+        return max(0.0, self._deadline - time.monotonic()) if self.live else 0.0
+
+    def focus(self) -> tuple[str, Slot] | None:
+        """크게 보여줄 챔피언: 저장된 밴픽이면 내 챔피언, 진행 중이면 지금 고르는 챔피언 -> 마지막 픽 -> 내 챔피언."""
+        d = self.draft
+        if d is None:
+            return None
+        slots = [(MINE, s) for s in d.mine] + [(THEIRS, s) for s in d.theirs]
+        shown = [x for x in slots if x[1].champion > 0]
+        mine = [x for x in shown if x[1].is_me]
+        if not self.live:
+            return next(iter(mine or shown), None)
+        choosing = [x for x in shown if x[1].active == "pick"]
+        last = sorted((x for x in shown if x[1].locked and x[1].order), key=lambda x: -x[1].order)
+        return next(iter([x for x in choosing if x[1].is_me] or choosing or last or mine), None)
+
+    # ------------------------------------------------------------------ helpers
+    def _image(self, kind: str, champ: int) -> QPixmap | None:
+        if champ <= 0:
+            return None
+        key = (kind, champ)
+        if key not in self._images:
+            path = self.catalog.path(kind, champ)
+            self._images[key] = QPixmap(str(path)) if path.exists() else QPixmap()
+        pm = self._images[key]
+        return None if pm.isNull() else pm
+
+    def _draw_cover(self, p: QPainter, r: QRectF, kind: str, champ: int, top: float = 0.5) -> bool:
+        """그림을 r 에 꽉 차게(넘치는 부분은 잘라서) 그린다. top: 세로로 넘칠 때 위쪽에서 자를 비율."""
+        pm = self._image(kind, champ)
+        if pm is None:
+            return False
+        ratio = self.devicePixelRatioF()
+        w, h = max(1, round(r.width() * ratio)), max(1, round(r.height() * ratio))
+        key = (kind, champ, w, h)
+        if key not in self._scaled:
+            if len(self._scaled) > 120:  # 창 크기를 계속 바꾸면 쌓이므로
+                self._scaled.clear()
+            big = pm.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            self._scaled[key] = big.copy((big.width() - w) // 2, int((big.height() - h) * top), w, h)
+        p.drawPixmap(r, self._scaled[key], QRectF(0, 0, w, h))
+        return True
+
+    def _text(self, p: QPainter, r: QRectF, text: str, px: float, color=Qt.white, flags=Qt.AlignCenter,
+              weight=QFont.Bold) -> None:
+        f = QFont(self.font())
+        f.setFamilies(["Malgun Gothic", *f.families()])
+        f.setWeight(weight)
+        f.setPixelSize(max(11, round(px)))
+        p.setFont(f)
+        p.setPen(QColor(color))
+        p.drawText(r, int(flags) | Qt.TextSingleLine, p.fontMetrics().elidedText(text, Qt.ElideRight, int(r.width())))
+
+    # ------------------------------------------------------------------ painting
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
+        w, h = float(self.width()), float(self.height())
+        p.fillRect(self.rect(), BG)
+        u = min(w / BASE_W, h / BASE_H)
+        if self.draft is None:
+            self._text(p, QRectF(0, 0, w, h), self.empty_text, 22 * u, MUTED)
+            return
+        top_h, strip_h = 60 * u, h * 0.29
+        stage = QRectF(0, top_h, w, h - top_h - strip_h)
+        strip = QRectF(0, h - strip_h, w, strip_h)
+        self._paint_stage(p, stage, u)
+        self._paint_top(p, QRectF(0, 0, w, top_h), u)
+        self._paint_bans(p, stage, u)
+        center_w = w * 0.166
+        slot_w = (w - center_w) / (2 * TEAM_SIZE)
+        for team, slots, x0 in ((MINE, self.draft.mine, 0.0), (THEIRS, self.draft.theirs, w - slot_w * TEAM_SIZE)):
+            for i in range(TEAM_SIZE):
+                r = QRectF(x0 + i * slot_w, strip.top(), slot_w, strip_h)
+                self._paint_slot(p, r, team, slots[i] if i < len(slots) else Slot(), u)
+        self._paint_center(p, QRectF((w - center_w) / 2, strip.top(), center_w, strip_h), u)
+        self._paint_timer(p, strip, u)
+
+    def _paint_top(self, p: QPainter, r: QRectF, u: float) -> None:
+        """진행 순서: 밴은 회색에 빗금, 픽은 팀 색 밑줄."""
+        p.fillRect(r, QColor(0, 0, 0))
+        label_w = 190 * u
+        self._text(p, QRectF(r.left() + 14 * u, r.top(), label_w - 14 * u, r.height()),
+                   "● 밴픽 진행 중" if self.live else (self.title or "밴픽"), 16 * u,
+                   RED.lighter(130) if self.live else Qt.white, Qt.AlignLeft | Qt.AlignVCenter)
+        steps = self.draft.steps
+        if not steps:
+            return
+        avail = r.width() - label_w - 14 * u
+        size = min(36 * u, avail / len(steps) - 4 * u)
+        x = r.left() + label_w
+        prev = None
+        for st in steps:
+            if prev and prev != st["type"]:
+                x += min(14 * u, size * 0.4)  # 밴 단계와 픽 단계 사이
+            prev = st["type"]
+            box = QRectF(x, r.center().y() - size / 2 - 2 * u, size, size)
+            self._paint_icon(p, box, st["champion"], banned=st["type"] == "ban", u=u)
+            p.fillRect(QRectF(x, box.bottom() + 2 * u, size, 3 * u), TEAM_COLORS[st["team"]])
+            x += size + 4 * u
+
+    def _paint_icon(self, p: QPainter, r: QRectF, champ: int, banned: bool, u: float) -> None:
+        p.fillRect(r, QColor("#171a22"))
+        if champ > 0:
+            if banned:
+                p.setOpacity(0.6)
+            if not self._draw_cover(p, r, "icon", champ):
+                self._text(p, r, self.catalog.name(champ), 11 * u)
+            p.setOpacity(1.0)
+        if banned and champ != 0:  # 밴 안 함(-1)도 빗금으로 표시
+            p.setPen(QPen(QColor(255, 255, 255, 220), max(1.5, 2 * u)))
+            p.drawLine(r.topLeft() + QPointF(3 * u, 3 * u), r.bottomRight() - QPointF(3 * u, 3 * u))
+
+    def _paint_stage(self, p: QPainter, r: QRectF, u: float) -> None:
+        """중계의 카메라 자리. 다른 것(웹캠 등)으로 바꾸려면 여기만 바꾸면 된다."""
+        p.save()
+        p.setClipRect(r)
+        bg = QLinearGradient(r.topLeft(), r.topRight())
+        bg.setColorAt(0, QColor("#0f2038"))
+        bg.setColorAt(0.5, QColor("#0a0c14"))
+        bg.setColorAt(1, QColor("#35131a"))
+        p.fillRect(r, bg)
+        found = self.focus()
+        if found is None:
+            self._text(p, r, "챔피언을 고르는 중입니다" if self.live else "", 24 * u, MUTED)
+            p.restore()
+            return
+        team, s = found
+        self._draw_cover(p, r, "splash", s.champion, top=0.25)
+        shade = QLinearGradient(r.topLeft(), r.bottomLeft())
+        shade.setColorAt(0, QColor(0, 0, 0, 40))
+        shade.setColorAt(0.5, QColor(0, 0, 0, 0))
+        shade.setColorAt(1, QColor(0, 0, 0, 215))
+        p.fillRect(r, shade)
+        who = "내 챔피언" if s.is_me else TEAM_NAMES[team]
+        state = "선택 중" if self.live and not s.locked else ""
+        caption = " · ".join(x for x in (who, POSITIONS.get(s.position, ""), state) if x)
+        side = 280 * u  # 양쪽 밴 상자를 피한다
+        box = QRectF(r.left() + side, r.bottom() - 118 * u, r.width() - 2 * side, 104 * u)
+        self._text(p, QRectF(box.left(), box.top(), box.width(), 66 * u), self.catalog.name(s.champion), 50 * u,
+                   weight=QFont.Black)
+        self._text(p, QRectF(box.left(), box.top() + 68 * u, box.width(), 28 * u), caption, 19 * u,
+                   GOLD if s.is_me else TEAM_COLORS[team].lighter(140))
+        p.restore()
+
+    def _paint_bans(self, p: QPainter, stage: QRectF, u: float) -> None:
+        d = self.draft
+        count = max(TEAM_SIZE, len(d.my_bans), len(d.their_bans))
+        if not (d.my_bans or d.their_bans):
+            return  # 밴이 없는 모드 (칼바람 등)
+        icon, gap, head = 46 * u, 4 * u, 30 * u
+        w = count * icon + (count + 1) * gap
+        h = head + icon + gap
+        for team, bans, x in ((MINE, d.my_bans, stage.left()), (THEIRS, d.their_bans, stage.right() - w)):
+            box = QRectF(x, stage.bottom() - h, w, h)
+            p.fillRect(box, QColor(0, 0, 0, 235))
+            self._text(p, QRectF(x, box.top(), w, head), f"{TEAM_NAMES[team]} 밴", 15 * u)
+            for i in range(count):
+                r = QRectF(x + gap + i * (icon + gap), box.top() + head, icon, icon)
+                self._paint_icon(p, r, bans[i] if i < len(bans) else 0, banned=True, u=u)
+
+    def _paint_slot(self, p: QPainter, r: QRectF, team: str, s: Slot, u: float) -> None:
+        color = TEAM_COLORS[team]
+        g = QLinearGradient(r.topLeft(), r.bottomLeft())
+        g.setColorAt(0, QColor("#1a1e29"))
+        g.setColorAt(1, color.darker(420))
+        p.fillRect(r, g)
+        if s.champion > 0:
+            p.setOpacity(1.0 if s.locked or not self.live else 0.45)
+            if not self._draw_cover(p, r, "portrait", s.champion, top=0.2):
+                self._draw_cover(p, r, "icon", s.champion)
+            p.setOpacity(1.0)
+        shade = QLinearGradient(r.topLeft(), r.bottomLeft())
+        shade.setColorAt(0.35, QColor(0, 0, 0, 0))
+        shade.setColorAt(1, QColor(0, 0, 0, 230))
+        p.fillRect(r, shade)
+
+        pad = 8 * u
+        # 중계처럼 세로로 눕힌 이름 (왼쪽 아래에서 위로)
+        name = self.catalog.name(s.champion)
+        if name:
+            p.save()
+            p.translate(r.left() + pad, r.bottom() - pad)
+            p.rotate(-90)
+            self._text(p, QRectF(0, 0, r.height() - 44 * u, 28 * u), name, 21 * u,
+                       flags=Qt.AlignLeft | Qt.AlignVCenter, weight=QFont.Black)
+            p.restore()
+        pos = POSITIONS.get(s.position, "")
+        if pos:
+            self._text(p, QRectF(r.left() + pad, r.bottom() - 30 * u, r.width() - 2 * pad, 22 * u), pos, 16 * u,
+                       GOLD if s.is_me else QColor("#d7dae3"), Qt.AlignRight | Qt.AlignVCenter)
+        if s.order:
+            self._text(p, QRectF(r.left() + pad, r.top() + 10 * u, r.width() - 2 * pad, 18 * u), f"{s.order}픽",
+                       13 * u, QColor(255, 255, 255, 210), Qt.AlignLeft | Qt.AlignVCenter)
+        if s.is_me:
+            tag = QRectF(r.right() - 34 * u, r.top() + 10 * u, 26 * u, 20 * u)
+            p.fillRect(tag, GOLD)
+            self._text(p, tag, "나", 13 * u, QColor("#1a1408"))
+        if self.live and s.active:
+            glow = QColor(RED if s.active == "ban" else GOLD)
+            self._text(p, QRectF(r.left(), r.center().y() - 14 * u, r.width(), 28 * u),
+                       "밴 중" if s.active == "ban" else "픽 중", 20 * u, glow.lighter(125), weight=QFont.Black)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(glow, 3 * u))
+            p.drawRect(r.adjusted(2 * u, 5 * u, -2 * u, -2 * u))
+        p.fillRect(QRectF(r.right() - 1, r.top(), 1, r.height()), QColor(0, 0, 0))
+
+    def _paint_center(self, p: QPainter, r: QRectF, u: float) -> None:
+        d = self.draft
+        p.fillRect(r, QColor(0, 0, 0))
+        half = r.width() / 2
+        for team, x in ((MINE, r.left()), (THEIRS, r.left() + half)):
+            on = self.live and team in d.acting
+            self._text(p, QRectF(x, r.top() + 18 * u, half, 28 * u), TEAM_NAMES[team], 18 * u,
+                       Qt.white if on or not self.live else MUTED, weight=QFont.Black)
+            p.fillRect(QRectF(x + half * 0.2, r.top() + 50 * u, half * 0.6, 4 * u),
+                       TEAM_COLORS[team] if on or not self.live else QColor("#2a2e39"))
+        mid = QRectF(r.left(), r.top() + 62 * u, r.width(), 76 * u)
+        if self.live:
+            self._text(p, mid, str(int(self.time_left() + 0.99)) if d.time_total else "-", 60 * u, weight=QFont.Black)
+            state = {"ban": "밴 단계", "pick": "픽 단계"}.get(d.acting_type) or {
+                "PLANNING": "준비", "FINALIZATION": "마무리", "GAME_STARTING": "곧 시작"}.get(d.phase, "")
+        else:
+            self._text(p, mid, "VS", 46 * u, weight=QFont.Black)
+            state = "밴픽 완료"
+        self._text(p, QRectF(r.left(), mid.bottom() + 6 * u, r.width(), 26 * u), state, 17 * u, MUTED)
+        if self.live and len(d.acting) == 1:
+            arrow = "◀" if MINE in d.acting else "▶"
+            x = r.left() if MINE in d.acting else r.right() - 34 * u
+            self._text(p, QRectF(x, mid.top(), 34 * u, mid.height()), arrow, 18 * u)
+
+    def _paint_timer(self, p: QPainter, strip: QRectF, u: float) -> None:
+        """칸 위의 빨간 줄: 남은 시간만큼 가운데로 줄어든다."""
+        p.fillRect(QRectF(strip.left(), strip.top(), strip.width(), 5 * u), QColor("#1c1e26"))
+        total = self.draft.time_total
+        if self.live and total:
+            w = strip.width() * min(1.0, self.time_left() / total)
+            p.fillRect(QRectF(strip.center().x() - w / 2, strip.top(), w, 5 * u), RED)

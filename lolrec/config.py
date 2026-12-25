@@ -38,6 +38,7 @@ class Settings:
 
     # 데스 리플레이
     death_replay_enabled: bool = True
+    replay_target: str = "app"  # app: 앱 창 안에서 재생 / overlay: 게임 위 작은 창
     replay_before_sec: float = 8.0
     replay_after_sec: float = 2.0
     replay_overlay_position: str = "top-center"  # top-left/top-center/top-right/bottom-left/bottom-right

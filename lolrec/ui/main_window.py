@@ -12,26 +12,29 @@ from pathlib import Path
 import dataclasses
 import threading
 
-from PySide6.QtCore import QItemSelection, QItemSelectionModel, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QItemSelection, QItemSelectionModel, QRectF, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMainWindow, QMenu,
-    QMessageBox, QProgressDialog, QPushButton, QSplitter, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget,
+    QMessageBox, QProgressDialog, QPushButton, QSplitter, QStackedWidget, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
 from .. import APP_DISPLAY_NAME, __version__
 from ..analysis import queue_name
 from ..config import Settings, save_settings
+from ..draft import DRAFT_FILE, ChampionCatalog, DraftWatcher, load_draft
 from ..exporter import export_games
 from ..fetcher import MatchFetcher
+from ..paths import app_data_dir
 from ..storage import GameRow, Storage
 from ..watcher import (
     GameWatcher, PipelineCache, delete_videos, plan_keep_recent, plan_storage_limit,
 )
 from . import theme
 from .dashboard import Dashboard
-from .overlay import ReplayOverlay
+from .draft_view import DraftView
+from .overlay import InlineReplay, ReplayOverlay
 from .player import PlayerView
 from .settings_dialog import SettingsDialog
 
@@ -112,6 +115,12 @@ class MainWindow(QMainWindow):
         self.fetcher = MatchFetcher(settings, storage)
         self.watcher.on_game_processed = self.fetcher.enqueue
         self.overlay = ReplayOverlay(settings)
+        self.replay = InlineReplay(settings)
+        self._pending_replay: tuple[str, float, float] | None = None  # 창이 안 보일 때 온 리플레이
+        self.catalog = ChampionCatalog(app_data_dir() / "champions")
+        self.drafts = DraftWatcher(self.catalog)
+        self.watcher.draft_provider = self.drafts.draft_for
+        self._tab_before_draft: int | None = None  # 밴픽이 시작되기 전에 보던 탭
 
         # ---- 녹화 목록 + 플레이어
         self.table = QTableWidget(0, len(self.COLUMNS))
@@ -156,7 +165,11 @@ class MainWindow(QMainWindow):
 
         split = QSplitter(Qt.Horizontal)
         split.addWidget(list_panel)
-        split.addWidget(self.player)
+        # 죽으면 플레이어 자리에서 리플레이를 틀고, 닫으면 플레이어로 돌아온다
+        self.player_stack = QStackedWidget()
+        self.player_stack.addWidget(self.player)
+        self.player_stack.addWidget(self.replay)
+        split.addWidget(self.player_stack)
         split.setStretchFactor(0, 2)
         split.setStretchFactor(1, 5)
         split.setSizes([460, 940])
@@ -165,6 +178,8 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(split, "녹화")
         self.tabs.addTab(self.dashboard, "대시보드")
+        self.draft_view = DraftView(self.catalog)
+        self.tabs.addTab(self.draft_view, "밴픽")
         self.tabs.currentChanged.connect(lambda i: self.dashboard.refresh() if i == 1 else None)
         self.setCentralWidget(self.tabs)
 
@@ -190,8 +205,13 @@ class MainWindow(QMainWindow):
         self.watcher.error.connect(self._show_error)
         self.watcher.recording_started.connect(self._on_recording_started)
         self.watcher.recording_finished.connect(self._on_recording_finished)
-        self.watcher.death_replay_ready.connect(self.overlay.play_clip)
+        self.watcher.death_replay_ready.connect(self._on_death_replay)
         self.watcher.respawned.connect(self.overlay.finish)
+        self.watcher.replay_expired.connect(self._close_replay)
+        self.replay.closed.connect(lambda: self.player_stack.setCurrentWidget(self.player))
+        self.drafts.updated.connect(self._on_draft_updated)
+        self.drafts.ended.connect(self._on_draft_ended)
+        self.drafts.assets_changed.connect(self.draft_view.reload_assets)
         self.fetcher.status.connect(self._set_status)
         self.fetcher.error.connect(self._show_error)
         self.fetcher.game_updated.connect(self._on_game_updated)
@@ -208,6 +228,7 @@ class MainWindow(QMainWindow):
         self.refresh_list()
         self.watcher.start()
         self.fetcher.start()
+        self.drafts.start()
 
     def _watch_screen(self, screen) -> None:
         screen.geometryChanged.connect(lambda _g: self._update_screen_size())
@@ -295,6 +316,12 @@ class MainWindow(QMainWindow):
                 self.dashboard.show_gold_diff(g.match_id, g.puuid or "", g.riot_id or "")
             return
         self._loaded = key
+        self._close_replay()
+        if not self.draft_view.live:
+            started = f"{g.started_dt:%m/%d %H:%M}" if g.started_dt else ""
+            self.draft_view.set_draft(load_draft(folder / DRAFT_FILE) if folder else None,
+                                      title=f"{g.champion or '?'} · {started}".strip(" ·"),
+                                      empty_text="이 경기에는 저장된 밴픽이 없습니다")
         self.player.load(Path(video) if video else None, events_file, title)
         self.dashboard.show_gold_diff(g.match_id, g.puuid or "", g.riot_id or "")
 
@@ -501,7 +528,54 @@ class MainWindow(QMainWindow):
             # 타임라인 이벤트가 추가됐을 수 있으니 이벤트만 다시 읽기 (재생 위치/상태 유지)
             self._on_select(reload_events=True)
 
+    # ------------------------------------------------------------------ death replay / draft
+    def _on_death_replay(self, path: str, seek: float, length: float) -> None:
+        if self.settings.replay_target == "overlay":
+            self.overlay.play_clip(path, seek, length)
+            return
+        self._pending_replay = (path, seek, length)
+        self._play_pending_replay()
+
+    def _play_pending_replay(self) -> None:
+        """창이 보일 때만 재생한다. 최소화/트레이 상태면 게임을 가리지 않도록 창을 열 때까지 기다린다."""
+        if self._pending_replay is None or not self.isVisible() or self.isMinimized():
+            return
+        clip, self._pending_replay = self._pending_replay, None
+        self.player.player.pause()
+        self.player_stack.setCurrentWidget(self.replay)
+        self.tabs.setCurrentIndex(0)
+        self.replay.play_clip(*clip)
+
+    def _close_replay(self) -> None:
+        self._pending_replay = None
+        self.replay.finish()
+
+    def _on_draft_updated(self, draft) -> None:
+        if not self.draft_view.live:  # 새 밴픽이 시작됨
+            self._tab_before_draft = self.tabs.currentIndex()
+            self.player.player.pause()
+            self.tabs.setCurrentWidget(self.draft_view)
+        self.draft_view.set_draft(draft, live=True)
+
+    def _on_draft_ended(self, started: bool) -> None:
+        """게임이 시작되면 완성된 밴픽을 그대로 보여주고, 취소되면 보던 탭으로 돌아간다."""
+        if started:
+            self.draft_view.set_live(False)
+            return
+        self.draft_view.set_draft(None, empty_text="밴픽이 취소되었습니다. 다시 시작되면 여기에 보입니다")
+        if self.tabs.currentWidget() is self.draft_view and self._tab_before_draft is not None:
+            self.tabs.setCurrentIndex(self._tab_before_draft)
+
     # ------------------------------------------------------------------ window
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._play_pending_replay()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange:
+            self._play_pending_replay()
+
     def show_normal(self) -> None:
         self.show()
         self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
@@ -515,6 +589,7 @@ class MainWindow(QMainWindow):
         # X 버튼은 트레이로 숨기기 (녹화는 계속)
         event.ignore()
         self.player.player.pause()
+        self.replay.player.pause()
         self.hide()
         self.tray.showMessage(APP_DISPLAY_NAME, "트레이에서 계속 실행됩니다. 종료하려면 트레이 아이콘 → 종료",
                               QSystemTrayIcon.Information, 3000)
@@ -530,6 +605,7 @@ class MainWindow(QMainWindow):
         self._set_status("종료 중...")
         self.player.unload()
         self.overlay.finish()
+        self._close_replay()
         if self.watcher.busy:
             # 영상 정리는 몇 분 걸릴 수 있으므로 창을 멈추지 않고 진행 상황만 보여준다
             dlg = QProgressDialog("녹화한 영상을 정리하고 있습니다.\n끝나면 자동으로 종료됩니다.", "강제 종료", 0, 0)
@@ -544,6 +620,7 @@ class MainWindow(QMainWindow):
 
     def _shutdown_worker(self) -> None:
         try:
+            self.drafts.stop()
             self.watcher.stop()  # 영상 정리까지 끝날 때까지 대기
             self.shutdown_clean = self.fetcher.stop()  # API 작업자가 실제로 끝났는지
         except Exception:

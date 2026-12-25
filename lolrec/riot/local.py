@@ -126,6 +126,14 @@ class LcuClient:
             pass
         return None
 
+    def get_bytes(self, path: str) -> bytes | None:
+        """클라이언트가 가진 그림 파일 등."""
+        try:
+            r = self.session.get(self.creds.base_url + path, timeout=self.timeout)
+            return r.content if r.status_code == 200 else None
+        except requests.RequestException:
+            return None
+
     def gameflow_phase(self) -> str | None:
         return self.get("/lol-gameflow/v1/gameflow-phase")
 

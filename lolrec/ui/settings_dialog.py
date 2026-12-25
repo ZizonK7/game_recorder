@@ -15,6 +15,7 @@ ENCODER_NAMES = {"auto": "자동 (권장)", "nvenc": "NVIDIA (NVENC)", "amf": "A
                  "qsv": "Intel (QuickSync)", "x264": "CPU (x264, 느림)"}
 POSITIONS = {"top-center": "위 가운데", "top-left": "위 왼쪽", "top-right": "위 오른쪽",
              "bottom-left": "아래 왼쪽", "bottom-right": "아래 오른쪽"}
+REPLAY_TARGETS = {"app": "앱 창 안에서 (두 번째 모니터용)", "overlay": "게임 위 작은 창"}
 
 
 class SettingsDialog(QDialog):
@@ -114,6 +115,12 @@ class SettingsDialog(QDialog):
         self.replay_on = QCheckBox("죽으면 리플레이 자동 재생")
         self.replay_on.setChecked(s.death_replay_enabled)
         f.addRow(self.replay_on)
+        self.target = QComboBox()
+        for k, v in REPLAY_TARGETS.items():
+            self.target.addItem(v, k)
+        self.target.setCurrentIndex(max(0, self.target.findData(s.replay_target)))
+        self.target.currentIndexChanged.connect(self._update_replay_rows)
+        f.addRow("재생할 곳", self.target)
         self.before = QDoubleSpinBox()
         self.before.setRange(2, 30)
         self.before.setSuffix(" 초")
@@ -143,14 +150,22 @@ class SettingsDialog(QDialog):
         self.replay_vol.setSuffix(" %")
         self.replay_vol.setValue(int(s.replay_volume * 100))
         f.addRow("리플레이 소리", self.replay_vol)
-        note = QLabel("리플레이 창은 '테두리 없는 창 모드'에서 게임 위에 표시됩니다.\n"
+        note = QLabel("앱 창 안에서: 앱을 두 번째 모니터에 띄워 두면 죽었을 때 녹화 탭에서 바로 재생됩니다.\n"
+                      "앱이 최소화되어 있거나 트레이에 있으면 창을 띄우지 않고, 앱을 열 때 재생합니다.\n\n"
+                      "게임 위 작은 창: '테두리 없는 창 모드'에서 게임 위에 표시됩니다.\n"
                       "전체 화면 모드에서는 보이지 않지만, 녹화 목록에서 데스 장면으로 바로 이동할 수 있습니다.\n"
                       "리플레이 창은 제목 줄을 끌어서 옮기고 오른쪽 아래 모서리로 크기를 바꿀 수 있으며,\n"
                       "옮긴 위치는 다음 리플레이에도 유지됩니다 (위치/크기 설정을 바꾸면 초기화).\n"
                       "창을 눌러도 키보드 입력은 게임으로 가고, 리플레이 창은 녹화 영상에 찍히지 않습니다.")
         note.setObjectName("muted")
         f.addRow(note)
+        self._update_replay_rows()
         return w
+
+    def _update_replay_rows(self) -> None:
+        """작은 창에만 쓰는 설정은 작은 창을 골랐을 때만 바꿀 수 있게."""
+        for w in (self.position, self.scale, self.close_respawn):
+            w.setEnabled(self.target.currentData() == "overlay")
 
     def _api_tab(self) -> QWidget:
         s = self.s
@@ -238,6 +253,7 @@ class SettingsDialog(QDialog):
         s.max_storage_gb = self.max_storage.value()
         s.keep_recent_videos = self.keep_recent.value()
         s.death_replay_enabled = self.replay_on.isChecked()
+        s.replay_target = self.target.currentData()
         s.replay_before_sec = self.before.value()
         s.replay_after_sec = self.after.value()
         position, scale = self.position.currentData(), self.scale.value() / 100

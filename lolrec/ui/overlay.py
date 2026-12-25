@@ -1,5 +1,9 @@
-"""죽었을 때 게임 위에 뜨는 즉시 리플레이 창.
+"""죽었을 때 바로 재생하는 데스 리플레이.
 
+InlineReplay  : 앱 창 안(녹화 탭의 플레이어 자리)에서 재생. 두 번째 모니터에 앱을 띄워 두고 보는 용도 (기본)
+ReplayOverlay : 게임 위에 뜨는 작은 창
+
+작은 창의 동작:
   * 죽으면 자동으로 떠서 재생한다. 창은 끌어서 옮기고 오른쪽 아래 모서리로 크기를 바꿀 수 있으며,
     옮긴 위치/크기는 기억한다 (상점 등 게임 UI 를 가리면 치워 둘 수 있게).
   * 게임 화면 밖(다른 모니터)에도 둘 수 있다. 게임이 커서를 게임 화면 안에 가둬 두므로 끄는 동안만
@@ -17,7 +21,7 @@ import ctypes.wintypes
 import logging
 import os
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, QUrl
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QGuiApplication, QMouseEvent
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -129,42 +133,13 @@ class _DragHandle(QLabel):
             self.overlay.remember_geometry()
 
 
-class ReplayOverlay(QWidget):
-    def __init__(self, settings: Settings):
-        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
-                         | Qt.WindowDoesNotAcceptFocus)
+class _ReplayPlayer:
+    """영상 + 재생/정지 + 재생바. 리플레이를 보여주는 두 위젯이 함께 쓴다."""
+
+    def _build_player(self, settings: Settings) -> tuple[QWidget, QHBoxLayout]:
         self.settings = settings
-        self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setObjectName("replayOverlay")
-        self.setStyleSheet("#replayOverlay { background: black; border: 2px solid #e66767; }"
-                           "QPushButton { color: white; background: transparent; border: 0;"
-                           " padding: 2px 8px; font-weight: 600; }"
-                           "QPushButton:hover { background: rgba(255,255,255,0.15); }"
-                           "QLabel { color: white; border: 0; }")
-        self.setMinimumSize(MIN_W, MIN_H)
-
-        # 제목 줄: 끌어서 옮기기 + 닫기
-        self.label = _DragHandle("✥  데스 리플레이", self)
-        self.label.setStyleSheet("padding: 3px 8px; font-weight: 600;")
-        self.btn_screen = QPushButton("⇆")
-        self.btn_screen.setToolTip("다음 모니터로 보내기")
-        self.btn_screen.clicked.connect(self.move_to_next_screen)
-        self.btn_close = QPushButton("✕")
-        self.btn_close.setToolTip("닫기")
-        self.btn_close.clicked.connect(self.finish)
-        header = QWidget()
-        header.setStyleSheet("background: #b03a3a;")
-        hl = QHBoxLayout(header)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.setSpacing(0)
-        hl.addWidget(self.label, 1)
-        hl.addWidget(self.btn_screen)
-        hl.addWidget(self.btn_close)
-
         self.video = QVideoWidget(self)
         self.video.setStyleSheet("border: 0;")
-
-        # 컨트롤: 재생/정지 + 재생바 + 시간 + 크기 조절 손잡이
         self.btn_play = QPushButton("❚❚")
         self.btn_play.setFixedWidth(34)
         self.btn_play.clicked.connect(self.toggle_play)
@@ -174,8 +149,6 @@ class ReplayOverlay(QWidget):
         self.slider.sliderReleased.connect(lambda: self._on_slider_moved(self.slider.value()))
         self.time_label = QLabel("0:00 / 0:00")
         self.time_label.setStyleSheet("color: #ddd; padding: 0 4px;")
-        grip = QSizeGrip(self)
-        grip.setToolTip("끌어서 크기 조절")
         controls = QWidget()
         controls.setStyleSheet("background: #1b1b1b;")
         cl = QHBoxLayout(controls)
@@ -184,15 +157,6 @@ class ReplayOverlay(QWidget):
         cl.addWidget(self.btn_play)
         cl.addWidget(self.slider, 1)
         cl.addWidget(self.time_label)
-        cl.addWidget(grip, 0, Qt.AlignBottom | Qt.AlignRight)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(2, 2, 2, 2)
-        layout.setSpacing(0)
-        layout.addWidget(header)
-        layout.addWidget(self.video, 1)
-        layout.addWidget(controls)
-        self._chrome_h = header.sizeHint().height() + controls.sizeHint().height() + 4
 
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -206,37 +170,22 @@ class ReplayOverlay(QWidget):
         self._start = 0.0
         self._end = 0.0
         self._pending_seek: float | None = None
-        self._placing = False
-        self._win_styled = False
-        # 모서리로 크기를 바꾸는 동안 매번 저장하지 않도록 잠깐 모았다가 저장
-        self._save_timer = QTimer(self)
-        self._save_timer.setSingleShot(True)
-        self._save_timer.setInterval(400)
-        self._save_timer.timeout.connect(self.remember_geometry)
+        return controls, cl
 
-    # ------------------------------------------------------------------ public
-    def play_clip(self, path: str, seek: float, length: float) -> None:
+    def _load_clip(self, path: str, seek: float, length: float) -> None:
         self._start = max(0.0, seek)
         self._end = self._start + max(0.0, length)
         self.slider.setRange(0, int((self._end - self._start) * 1000))
         self.slider.setValue(0)
         self._update_time(0.0)
-        if not self.isVisible():
-            self._place()
-        self.btn_screen.setVisible(len(QGuiApplication.screens()) > 1)
         self.audio.setVolume(self.settings.replay_volume)
         self._pending_seek = self._start
         self.player.setSource(QUrl.fromLocalFile(path))
-        self.show()
-        self._apply_win_styles()
-        self.player.play()
 
-    def finish(self) -> None:
-        self._save_timer.stop()
+    def _unload_clip(self) -> None:
         self.player.stop()
         self.player.setSource(QUrl())
         self._pending_seek = None
-        self.hide()
 
     def toggle_play(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlayingState:
@@ -246,34 +195,6 @@ class ReplayOverlay(QWidget):
             self._seek(0.0)  # 끝까지 봤으면 처음부터
         self.player.play()
 
-    def move_to_next_screen(self) -> None:
-        """창을 다음 모니터의 같은 자리쯤으로 보낸다 (커서를 게임 밖으로 못 꺼낼 때도 옮길 수 있게)."""
-        screens = QGuiApplication.screens()
-        if len(screens) < 2:
-            return
-        cur = QGuiApplication.screenAt(self.geometry().center()) or self.screen()
-        idx = screens.index(cur) if cur in screens else 0
-        dst = screens[(idx + 1) % len(screens)]
-        self._placing = True
-        try:
-            self.setGeometry(map_rect_to_screen(self.geometry(), cur.geometry(), dst.availableGeometry()))
-        finally:
-            self._placing = False
-        self.remember_geometry()
-
-    def remember_geometry(self) -> None:
-        """사용자가 옮기거나 크기를 바꾼 창 위치를 다음 리플레이에도 쓰도록 저장."""
-        g = self.geometry()
-        rect = [g.x(), g.y(), g.width(), g.height()]
-        if self.settings.replay_overlay_rect == rect:
-            return
-        self.settings.replay_overlay_rect = rect
-        try:
-            save_settings(self.settings)
-        except OSError:
-            log.warning("리플레이 창 위치 저장 실패", exc_info=True)
-
-    # ------------------------------------------------------------------ internals
     def _seek(self, rel: float) -> None:
         """리플레이 구간 시작 기준 rel 초로 이동."""
         rel = min(max(rel, 0.0), self._end - self._start)
@@ -309,6 +230,102 @@ class ReplayOverlay(QWidget):
             # 파일 끝: 창은 닫지 않고 마지막 장면에서 멈춘다 (부활하면 닫히고, ✕ 로 닫을 수 있다)
             self.player.pause()
 
+
+class ReplayOverlay(_ReplayPlayer, QWidget):
+    def __init__(self, settings: Settings):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setObjectName("replayOverlay")
+        self.setStyleSheet("#replayOverlay { background: black; border: 2px solid #e66767; }"
+                           "QPushButton { color: white; background: transparent; border: 0;"
+                           " padding: 2px 8px; font-weight: 600; }"
+                           "QPushButton:hover { background: rgba(255,255,255,0.15); }"
+                           "QLabel { color: white; border: 0; }")
+        self.setMinimumSize(MIN_W, MIN_H)
+
+        # 제목 줄: 끌어서 옮기기 + 닫기
+        self.label = _DragHandle("✥  데스 리플레이", self)
+        self.label.setStyleSheet("padding: 3px 8px; font-weight: 600;")
+        self.btn_screen = QPushButton("⇆")
+        self.btn_screen.setToolTip("다음 모니터로 보내기")
+        self.btn_screen.clicked.connect(self.move_to_next_screen)
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setToolTip("닫기")
+        self.btn_close.clicked.connect(self.finish)
+        header = QWidget()
+        header.setStyleSheet("background: #b03a3a;")
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(0)
+        hl.addWidget(self.label, 1)
+        hl.addWidget(self.btn_screen)
+        hl.addWidget(self.btn_close)
+
+        controls, cl = self._build_player(settings)
+        grip = QSizeGrip(self)
+        grip.setToolTip("끌어서 크기 조절")
+        cl.addWidget(grip, 0, Qt.AlignBottom | Qt.AlignRight)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(0)
+        layout.addWidget(header)
+        layout.addWidget(self.video, 1)
+        layout.addWidget(controls)
+        self._chrome_h = header.sizeHint().height() + controls.sizeHint().height() + 4
+
+        self._placing = False
+        self._win_styled = False
+        # 모서리로 크기를 바꾸는 동안 매번 저장하지 않도록 잠깐 모았다가 저장
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(400)
+        self._save_timer.timeout.connect(self.remember_geometry)
+
+    # ------------------------------------------------------------------ public
+    def play_clip(self, path: str, seek: float, length: float) -> None:
+        self._load_clip(path, seek, length)
+        if not self.isVisible():
+            self._place()
+        self.btn_screen.setVisible(len(QGuiApplication.screens()) > 1)
+        self.show()
+        self._apply_win_styles()
+        self.player.play()
+
+    def finish(self) -> None:
+        self._save_timer.stop()
+        self._unload_clip()
+        self.hide()
+
+    def move_to_next_screen(self) -> None:
+        """창을 다음 모니터의 같은 자리쯤으로 보낸다 (커서를 게임 밖으로 못 꺼낼 때도 옮길 수 있게)."""
+        screens = QGuiApplication.screens()
+        if len(screens) < 2:
+            return
+        cur = QGuiApplication.screenAt(self.geometry().center()) or self.screen()
+        idx = screens.index(cur) if cur in screens else 0
+        dst = screens[(idx + 1) % len(screens)]
+        self._placing = True
+        try:
+            self.setGeometry(map_rect_to_screen(self.geometry(), cur.geometry(), dst.availableGeometry()))
+        finally:
+            self._placing = False
+        self.remember_geometry()
+
+    def remember_geometry(self) -> None:
+        """사용자가 옮기거나 크기를 바꾼 창 위치를 다음 리플레이에도 쓰도록 저장."""
+        g = self.geometry()
+        rect = [g.x(), g.y(), g.width(), g.height()]
+        if self.settings.replay_overlay_rect == rect:
+            return
+        self.settings.replay_overlay_rect = rect
+        try:
+            save_settings(self.settings)
+        except OSError:
+            log.warning("리플레이 창 위치 저장 실패", exc_info=True)
+
+    # ------------------------------------------------------------------ internals
     def _default_rect(self, geo: QRect) -> QRect:
         w = int(geo.width() * self.settings.replay_overlay_scale)
         h = int(w * 9 / 16) + self._chrome_h
@@ -362,3 +379,42 @@ class ReplayOverlay(QWidget):
             self._win_styled = True
         except Exception:
             pass
+
+
+class InlineReplay(_ReplayPlayer, QWidget):
+    """앱 창 안에서 재생하는 데스 리플레이. 창을 앞으로 가져오거나 포커스를 바꾸지 않는다."""
+
+    closed = Signal()
+
+    def __init__(self, settings: Settings, parent=None):
+        super().__init__(parent)
+        title = QLabel("데스 리플레이")
+        title.setStyleSheet("background: transparent; color: white; padding: 6px 10px; font-size: 15px; font-weight: 600;")
+        self.btn_close = QPushButton("닫기")
+        self.btn_close.setToolTip("녹화 화면으로 돌아가기")
+        self.btn_close.clicked.connect(self.finish)
+        header = QWidget()
+        header.setObjectName("replayHeader")
+        header.setStyleSheet("#replayHeader { background: #b03a3a; }")
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(0, 0, 6, 0)
+        hl.addWidget(title, 1)
+        hl.addWidget(self.btn_close)
+        controls, cl = self._build_player(settings)
+        cl.setContentsMargins(4, 4, 4, 4)
+        self.btn_play.setFixedWidth(44)  # 앱 단추는 여백이 넓어 좁으면 그림이 잘린다
+        self.video.setMinimumSize(320, 180)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(header)
+        layout.addWidget(self.video, 1)
+        layout.addWidget(controls)
+
+    def play_clip(self, path: str, seek: float, length: float) -> None:
+        self._load_clip(path, seek, length)
+        self.player.play()
+
+    def finish(self) -> None:
+        self._unload_clip()
+        self.closed.emit()

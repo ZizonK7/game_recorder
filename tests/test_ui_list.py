@@ -4,6 +4,7 @@ import pytest
 from PySide6.QtWidgets import QMessageBox
 
 from lolrec.config import Settings
+from lolrec.draft import DraftWatcher
 from lolrec.fetcher import MatchFetcher
 from lolrec.storage import Storage
 from lolrec.ui import main_window as mw
@@ -16,6 +17,8 @@ from .fakes import make_match, make_timeline
 def window(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(GameWatcher, "start", lambda self: None)
     monkeypatch.setattr(MatchFetcher, "start", lambda self: None)
+    monkeypatch.setattr(DraftWatcher, "start", lambda self: None)  # 실제 롤 클라이언트에 접속하지 않게
+    monkeypatch.setattr(mw, "app_data_dir", lambda: tmp_path / "appdata")
     monkeypatch.setattr(mw, "save_settings", lambda s: None)
     monkeypatch.setattr(mw, "set_autostart", lambda enabled: None)  # 실제 레지스트리를 건드리지 않게
     st = Storage(tmp_path / "db.sqlite", tmp_path / "rec" / "data")
@@ -389,3 +392,71 @@ def test_corrupt_source_is_skipped(tmp_path):
     r = st.relocate_data(new)
     assert r.moved == 0 and r.failed == []  # 되살릴 수 없는 파일 때문에 계속 재시도하지 않음
     assert not (new / "matches" / "KR_9.json").exists()
+
+
+# --------------------------------------------------------------------------- 앱 안 데스 리플레이 / 밴픽 탭
+
+@pytest.fixture
+def replay_log(window, monkeypatch):
+    log = []
+    monkeypatch.setattr(window.replay, "play_clip", lambda *a: log.append(a))
+    monkeypatch.setattr(window.overlay, "play_clip", lambda *a: log.append(("overlay", *a)))
+    return log
+
+
+def test_death_replay_plays_inside_app_and_stays_after_respawn(window, replay_log):
+    window.show()
+    window.tabs.setCurrentIndex(1)
+    window.watcher.death_replay_ready.emit("a.mp4", 1.0, 10.0)
+    assert replay_log == [("a.mp4", 1.0, 10.0)]
+    assert window.tabs.currentIndex() == 0 and window.player_stack.currentWidget() is window.replay
+    window.watcher.respawned.emit()
+    assert window.player_stack.currentWidget() is window.replay
+    window.watcher.replay_expired.emit()  # 게임이 끝나면 파일을 놓고 녹화 화면으로
+    assert window.player_stack.currentWidget() is window.player
+
+
+def test_death_replay_waits_while_window_is_hidden(window, replay_log):
+    window.hide()
+    window.watcher.death_replay_ready.emit("a.mp4", 1.0, 10.0)
+    window.watcher.death_replay_ready.emit("b.mp4", 1.0, 10.0)
+    assert replay_log == [] and not window.isVisible()  # 창을 마음대로 띄우지 않는다
+    window.show()
+    assert replay_log == [("b.mp4", 1.0, 10.0)]  # 마지막 것만
+    window.hide()
+    window.watcher.death_replay_ready.emit("c.mp4", 1.0, 10.0)
+    window.watcher.replay_expired.emit()
+    window.show()
+    assert len(replay_log) == 1  # 게임이 끝나 지워진 리플레이는 틀지 않는다
+
+
+def test_death_replay_overlay_setting(window, replay_log):
+    window.settings.replay_target = "overlay"
+    window.watcher.death_replay_ready.emit("a.mp4", 1.0, 10.0)
+    assert replay_log == [("overlay", "a.mp4", 1.0, 10.0)]
+
+
+def test_draft_tab_follows_champ_select(window, tmp_path):
+    from lolrec.draft import DRAFT_FILE, Draft, Slot, save_draft
+
+    folder = tmp_path / "g"
+    folder.mkdir()
+    save_draft(folder / DRAFT_FILE, Draft(game_id=5, mine=[Slot(champion=1, is_me=True)]))
+    window.storage.create_game(match_id="KR_1", started_at="2026-10-01", status="none", folder=str(folder))
+    window.refresh_list()
+    window.table.selectRow(0)
+    assert window.draft_view.draft.game_id == 5 and not window.draft_view.live
+
+    live = Draft(game_id=6, mine=[Slot(champion=2)], time_left=5, time_total=30)
+    window.drafts.updated.emit(live)
+    assert window.tabs.currentWidget() is window.draft_view and window.draft_view.live
+    window.tabs.setCurrentIndex(0)
+    window.drafts.updated.emit(live)
+    assert window.tabs.currentIndex() == 0  # 밴픽 중에 직접 옮긴 탭은 되돌리지 않는다
+    window.tabs.setCurrentWidget(window.draft_view)
+    window.drafts.ended.emit(False)  # 닷지
+    assert window.tabs.currentIndex() == 0 and window.draft_view.draft is None
+
+    window.drafts.updated.emit(live)
+    window.drafts.ended.emit(True)
+    assert window.draft_view.draft is live and not window.draft_view.live

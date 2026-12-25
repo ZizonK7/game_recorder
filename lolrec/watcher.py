@@ -21,6 +21,7 @@ from PySide6.QtCore import QObject, Signal
 
 from . import events as ev
 from .config import Settings, save_settings
+from .draft import DRAFT_FILE, save_draft
 from .paths import audio_helper_path, ffmpeg_path
 from .recorder.audio import GameAudioCapture
 from .recorder.ffmpeg import (
@@ -107,6 +108,7 @@ class GameWatcher(QObject):
     recording_finished = Signal(int)       # game row id (영상 준비 완료)
     death_replay_ready = Signal(str, float, float)  # clip path, seek, length
     respawned = Signal()
+    replay_expired = Signal()              # 게임이 끝나 리플레이 조각이 곧 지워짐 -> 파일을 놓아야 한다
     error = Signal(str)
 
     POLL_SEC = 1.0
@@ -120,6 +122,7 @@ class GameWatcher(QObject):
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.on_game_processed = None  # 콜백: 녹화 정리 후 API 수집 요청 (game row id)
+        self.draft_provider = None  # 콜백: game id -> 이 게임의 밴픽 (없으면 None)
         self.recording = False
         # 녹화가 끝난 뒤 도는 작업(영상 정리, 데스 리플레이). 앱 종료 시 끝날 때까지 기다린다.
         self._workers: set[threading.Thread] = set()
@@ -247,6 +250,8 @@ class GameWatcher(QObject):
         folder = s.recordings_path / f"{started:%Y-%m-%d_%H%M%S}_{safe_name(champion or 'LoL')}"
         folder.mkdir(parents=True, exist_ok=True)
 
+        self._save_draft(folder, info.game_id)
+
         # 경기 도중 앱을 다시 켜면 같은 경기를 별도 녹화(session 2, 3 ...)로 이어서 기록한다
         match_id = match_id_for(platform, info.game_id) if info.game_id else None
         session = self.storage.next_session(match_id)
@@ -281,7 +286,8 @@ class GameWatcher(QObject):
         self.recording = True
         self.recording_started.emit(game_row)
         mode = game_window_mode()
-        mode_note = " (전체 화면 모드: 데스 리플레이 창이 보이지 않을 수 있음)" if mode == "fullscreen" else ""
+        mode_note = " (전체 화면 모드: 데스 리플레이 창이 보이지 않을 수 있음)" \
+            if mode == "fullscreen" and s.replay_target == "overlay" else ""
         self.status_changed.emit(f"녹화 중 - {champion} [{pipeline.name}]{mode_note}")
 
         collected: list[ev.GameEvent] = []
@@ -374,13 +380,15 @@ class GameWatcher(QObject):
 
                 if dead and self._is_alive(who):
                     dead = False
-                    if s.replay_close_on_respawn:
+                    # 앱 안에서 재생할 때는 게임을 가리지 않으므로 부활해도 남겨 둔다
+                    if s.replay_close_on_respawn and s.replay_target == "overlay":
                         self._cancel_replays()
 
                 if game_ended_at and time.monotonic() - game_ended_at > 8:
                     break
         finally:
             self._cancel_replays()  # 게임이 끝나면 만들던 리플레이도 띄우지 않는다
+            self.replay_expired.emit()
             recorder.stop()
             if audio:
                 audio.stop()
@@ -396,6 +404,15 @@ class GameWatcher(QObject):
             return
         self._start_worker(self._finalize, args, name="finalize")
         self._wait_game_end()
+
+    def _save_draft(self, folder: Path, game_id: int | None) -> None:
+        """방금 끝난 밴픽을 녹화 폴더에 남긴다. 실패해도 녹화는 계속한다."""
+        try:
+            draft = self.draft_provider(game_id) if self.draft_provider else None
+            if draft is not None:
+                save_draft(folder / DRAFT_FILE, draft)
+        except Exception:
+            log.warning("밴픽 저장 실패", exc_info=True)
 
     def _prepare_space(self) -> None:
         """녹화 시작 전에 용량 제한을 맞추고, 남은 공간이 부족하면 미리 알린다."""
